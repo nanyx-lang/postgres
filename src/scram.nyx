@@ -1,0 +1,206 @@
+--| SCRAM-SHA-256 (RFC 7677), the way PostgreSQL checks a password by default, from the client's
+  side: the client proves it knows the password without sending it, and checks that the server
+  knows it too.
+
+  [`start`] writes the client's first message, [`answer`] its final one from the server's first,
+  and [`verify`] checks the server's final message. [`check`] is the server's side, as a fake
+  server takes it. [`base64`] and [`fromBase64`] write and read the base64 the messages carry their
+  bytes in.
+export module scram
+
+import (
+  nanyx/collections
+  hash as hash
+)
+
+--| The 64 characters of base64, in order.
+def alphabet: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+--| The byte at `i` of `bytes`, or 0 past its end.
+def byteAt: Array(UInt8), int -> int = { bytes, i ->
+  match array.at(bytes, i)
+    | #some(byte) -> UInt8.toInt(byte)
+    | #notFound -> 0
+}
+
+--| The base64 character for the six bits `n`.
+def digit: int -> string = { n ->
+  string.substring(alphabet, start = n, length = 1)
+}
+
+--| `bytes` written in base64, with `=` padding.
+export def base64: Array(UInt8) -> string = { bytes ->
+  def length = array.length(bytes)
+  def groups = (length + 2) // 3
+
+  def group = { g ->
+    def at = g * 3
+
+    def n = int.bitOr(
+      int.bitOr(int.shiftLeft(byteAt(bytes, at), 16), int.shiftLeft(byteAt(bytes, at + 1), 8))
+      byteAt(bytes, at + 2)
+    )
+
+    def third = if at + 1 < length then digit(int.bitAnd(int.shiftRight(n, 6), 63)) else "="
+    def fourth = if at + 2 < length then digit(int.bitAnd(n, 63)) else "="
+    digit(int.shiftRight(n, 18)) ++ digit(int.bitAnd(int.shiftRight(n, 12), 63)) ++ third ++ fourth
+  }
+
+  string.join(list.map([0..<groups], group), "")
+}
+
+--| The six bits the base64 character `c` stands for, or -1 for a character that isn't one.
+def valueOf: int -> int = { c ->
+  if c >= 65 and c <= 90
+    then c - 65
+    else if c >= 97 and c <= 122
+      then c - 71
+      else if c >= 48 and c <= 57 then c + 4 else if c == 43 then 62 else if c == 47 then 63 else -1
+}
+
+--| The bytes `text` writes in base64, or `#invalidBase64`.
+export def fromBase64: string -> #some(Array(UInt8)) | #invalidBase64 = { text ->
+  def codes = list.filter(
+    list.map(array.toList(string.toUtf8(text)), UInt8.toInt)
+    { c -> c != 61 }
+  )
+
+  def values = list.map(codes, valueOf)
+
+  if list.any(values, { v -> v < 0 }) or list.length(values) % 4 == 1 then #invalidBase64 else
+    #some(array.fromList(decodeFrom(values, [])))
+}
+
+--| The bytes `values`, base64 digits, write, after `done`, the ones before them, last first.
+def decodeFrom: list(int), list(UInt8) -> list(UInt8) = { values, done ->
+  def byte = { n -> UInt8.fromInt(int.bitAnd(n, 255)) }
+
+  match values
+    | [a, b, c, d, ...rest] ->
+      def n = int.bitOr(
+        int.bitOr(int.shiftLeft(a, 18), int.shiftLeft(b, 12))
+        int.bitOr(int.shiftLeft(c, 6), d)
+      )
+
+      decodeFrom(rest, [byte(n), byte(int.shiftRight(n, 8)), byte(int.shiftRight(n, 16)), ...done])
+    | [a, b, c] ->
+      def n = int.bitOr(int.bitOr(int.shiftLeft(a, 18), int.shiftLeft(b, 12)), int.shiftLeft(c, 6))
+      list.reverse([byte(int.shiftRight(n, 8)), byte(int.shiftRight(n, 16)), ...done])
+    | [a, b] ->
+      def n = int.bitOr(int.shiftLeft(a, 18), int.shiftLeft(b, 12))
+      list.reverse([byte(int.shiftRight(n, 16)), ...done])
+    | _ -> list.reverse(done)
+}
+
+--| The client's first message, from `user` and `nonce`, a fresh random string of printable
+  characters other than `,`, with no channel binding. PostgreSQL takes the user from the startup
+  message, so its client sends `""`.
+export def start: string, string -> string = { user, nonce ->
+  "n,,{bare(user, nonce)}"
+}
+
+--| The client's first message without its header, `user` written with `=2C` for `,` and `=3D` for
+  `=`.
+def bare: string, string -> string = { user, nonce ->
+  def escaped = string.join(
+    list.map(
+      string.split(user, on = "=")
+      { part -> string.join(string.split(part, on = ","), "=2C") }
+    )
+    "=3D"
+  )
+
+  "n={escaped},r={nonce}"
+}
+
+--| What the server's first message, `message`, says: its nonce, which starts with the client's, the
+  salt and the iteration count.
+type ServerFirst = (nonce: string, salt: Array(UInt8), iterations: int)
+
+--| The value of the attribute `name` of `message`, such as `r` in `r=abc,s=...`.
+def attribute: string, string -> #some(string) | #notFound = { message, name ->
+  match list.find(string.split(message, on = ","), { part -> string.startsWith(part, "{name}=") })
+    | #some(part) -> #some(string.skip(part, string.length(name) + 1))
+    | #notFound -> #notFound
+}
+
+--| What `message`, the server's first message, says, or why it can't be read.
+def serverFirst: string, string -> #some(ServerFirst) | #malformed(string) = { message, nonce ->
+  match (attribute(message, "r"), attribute(message, "s"), attribute(message, "i"))
+    | (#some(r), #some(s), #some(i)) ->
+      match (fromBase64(s), int.fromString(i))
+        | (#some(salt), #some(iterations)) ->
+          if not string.startsWith(r, nonce) or r == nonce
+            then #malformed("the server's nonce doesn't extend the client's")
+            else if iterations < 1
+              then #malformed("the server asked for {iterations} iterations")
+              else #some(ServerFirst(nonce = r, salt = salt, iterations = iterations))
+        | _ -> #malformed("the server's first message has a bad salt or iteration count")
+    | _ -> #malformed("the server's first message isn't SCRAM: '{message}'")
+}
+
+--| The keys SCRAM derives from a password: the client's, the hash of it the server stores, and the
+  server's.
+type Keys = (client: Array(UInt8), stored: Array(UInt8), server: Array(UInt8))
+
+--| The keys `password`, salted with `salt` in `iterations` rounds, gives.
+def keysOf: string, Array(UInt8), int -> Keys = { password, salt, iterations ->
+  def salted = hash.hmacKey(hash.pbkdf2(string.toUtf8(password), salt, iterations))
+  def client = hash.hmac(salted, string.toUtf8("Client Key"))
+
+  Keys(
+    client = client
+    stored = hash.sha256(client)
+    server = hash.hmac(salted, string.toUtf8("Server Key"))
+  )
+}
+
+--| The server's final message, when `final`, the client's final message, proves it knows `password`,
+  or `#refused`: the server's side of SCRAM, after its first message, `serverFirst`, which gave
+  `salt` and `iterations`, answered the client's first, `clientFirst`.
+export def check
+  : string, Array(UInt8), int, string, string, string -> #some(string) | #refused
+  = { password, salt, iterations, clientFirst, serverFirst, final ->
+    match (string.splitOnce(final, on = ",p="), string.splitOnce(clientFirst, on = "n,,"))
+      | (#some(withoutProof, written), #some(_, firstBare)) ->
+        match fromBase64(written)
+          | #some(proof) ->
+            def keys = keysOf(password, salt, iterations)
+            def auth = string.toUtf8("{firstBare},{serverFirst},{withoutProof}")
+            def signature = hash.hmac(hash.hmacKey(keys.stored), auth)
+
+            if hash.sha256(hash.xor(proof, signature)) == keys.stored
+              then #some("v={base64(hash.hmac(hash.hmacKey(keys.server), auth))}")
+              else #refused
+          | #invalidBase64 -> #refused
+      | _ -> #refused
+  }
+
+--| The client's final message, which proves it knows `password`, and the server signature to
+  expect in the server's final message, from `user` and `nonce`, as [`start`] was given them, and
+  `message`, the server's first.
+export def answer
+  : string, string, string, string -> #some(string, Array(UInt8)) | #malformed(string)
+  = { user, password, nonce, message ->
+    match serverFirst(message, nonce)
+      | #some(first) ->
+        def keys = keysOf(password, first.salt, first.iterations)
+        def withoutProof = "c=biws,r={first.nonce}"
+        def auth = string.toUtf8("{bare(user, nonce)},{message},{withoutProof}")
+        def signature = hash.hmac(hash.hmacKey(keys.stored), auth)
+        def proof = hash.xor(keys.client, signature)
+        #some("{withoutProof},p={base64(proof)}", hash.hmac(hash.hmacKey(keys.server), auth))
+      | #malformed(why) -> #malformed(why)
+  }
+
+--| `#ok` when `message`, the server's final message, carries `expected`, the signature [`answer`]
+  gave, so that the server knows the password; otherwise why not.
+export def verify: string, Array(UInt8) -> #ok | #malformed(string) = { message, expected ->
+  match (attribute(message, "v"), attribute(message, "e"))
+    | (#some(v), _) ->
+      if v == base64(expected)
+        then #ok
+        else #malformed("the server's signature is wrong, so it doesn't know the password")
+    | (_, #some(e)) -> #malformed("the server refused the proof: {e}")
+    | _ -> #malformed("the server's final message isn't SCRAM: '{message}'")
+}

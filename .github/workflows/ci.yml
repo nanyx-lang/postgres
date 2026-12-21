@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test with compiler 0.88.0
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The compiler's releases are tagged compiler/<version> in nanyx-lang/nanyx, beside the VS Code extension's.
+      # The package is built and its formatting checked with the compiler it is written for.
+      - name: Download the compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NANYX_VERSION: 0.88.0
+        run: |
+          mkdir -p "$RUNNER_TEMP/nanyx"
+          gh release download "compiler/$NANYX_VERSION" --repo nanyx-lang/nanyx \
+            --pattern "nanyx-$NANYX_VERSION-linux-x64.tar.gz" --output "$RUNNER_TEMP/nanyx.tar.gz"
+          tar -xzf "$RUNNER_TEMP/nanyx.tar.gz" -C "$RUNNER_TEMP/nanyx"
+          echo "$RUNNER_TEMP/nanyx" >> "$GITHUB_PATH"
+
+      - name: Check the package
+        run: |
+          nanyx --version
+          nanyx check .
+
+      - name: Check the formatting
+        run: nanyx format --check src tests tests/live
+
+      - name: Run the tests against the fake PostgreSQL
+        run: tests/run.sh
+
+      # The live tests run against a real PostgreSQL, the version the README says the package is tested with. A
+      # connection from the host is checked with SCRAM-SHA-256, which the image trusts unless told otherwise.
+      - name: Start PostgreSQL
+        run: |
+          docker run -d --name postgres -p 5432:5432 -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 postgres:17
+          for i in $(seq 1 30); do
+            if docker exec postgres pg_isready -h 127.0.0.1 -U postgres; then exit 0; fi
+            sleep 1
+          done
+          docker logs postgres
+          exit 1
+
+      - name: Run the tests against PostgreSQL
+        run: tests/run.sh tests/live
+
+      - name: Pack the package
+        run: nanyx pack .
+
+  # A merge to main whose manifest names a version that has no release yet publishes it: `nanyx publish` checks it
+  # again, packs it and creates the release v<version>, which the package index's sync records. Any other merge, whose
+  # version is already released, publishes nothing. So bumping the version is releasing it.
+  publish:
+    name: Publish the manifest's version
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NANYX_VERSION: 0.88.0
+        run: |
+          mkdir -p "$RUNNER_TEMP/nanyx"
+          gh release download "compiler/$NANYX_VERSION" --repo nanyx-lang/nanyx \
+            --pattern "nanyx-$NANYX_VERSION-linux-x64.tar.gz" --output "$RUNNER_TEMP/nanyx.tar.gz"
+          tar -xzf "$RUNNER_TEMP/nanyx.tar.gz" -C "$RUNNER_TEMP/nanyx"
+          echo "$RUNNER_TEMP/nanyx" >> "$GITHUB_PATH"
+
+      - name: Download the dependencies
+        run: nanyx pull .
+
+      - name: Publish the version unless it is released
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          version=$(nanyx manifest --json . | jq -r .package.version)
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --silent 2>/dev/null; then
+            echo "v$version is already released: nothing to publish"
+          else
+            nanyx publish .
+          fi

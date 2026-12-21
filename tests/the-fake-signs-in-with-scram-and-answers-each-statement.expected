@@ -1,0 +1,11 @@
+postgres://ada@localhost:5432/app
+#some(17.0 (nanyx.postgres fake))
+SELECT 2
+[(name = name, typeOid = 25), (name = age, typeOid = 20)]
+[(#some(#text(Grace)), #some(#int(85))), (#some(#text(Linus)), #some(#null))]
+2
+#some(1)
+#serverError((code = 42601, detail = #none, hint = #none, message = syntax error at or near "nonsense", given [#bool(true), #null, #bytes([1, 2])], severity = ERROR))
+#some(1)
+#some([(columns = [(name = name, typeOid = 25), (name = age, typeOid = 20)], command = SELECT 2, rows = [[(name, #text(Grace)), (age, #int(85))], [(name, #text(Linus)), (age, #null)]])])
+#serverError((code = 28P01, detail = #none, hint = #none, message = password authentication failed, severity = FATAL))

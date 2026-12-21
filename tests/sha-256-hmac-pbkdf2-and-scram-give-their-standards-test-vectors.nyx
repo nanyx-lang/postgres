@@ -1,0 +1,58 @@
+::install nanyx.postgres ./nanyx.postgres
+
+import (
+  nanyx.postgres/hash as hash
+  nanyx.postgres/scram as scram
+)
+
+def hex: Array(UInt8) -> string = { bytes ->
+  array.fold(bytes, "", { written, b -> written ++ "{UInt8.toInt(b):02x}" })
+}
+
+def text: string -> Array(UInt8) = string.toUtf8
+
+-- FIPS 180-2's examples, and a message that needs a second block for its length.
+println(hex(hash.sha256(text("abc"))))
+println(hex(hash.sha256(text(""))))
+println(hex(hash.sha256(text("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))))
+println(hex(hash.sha256(array.init(1000, { _ -> UInt8.fromInt(97) }))))
+
+-- RFC 4231's test cases 2 and 6, the second with a key longer than a block.
+println(hex(hash.hmac(hash.hmacKey(text("Jefe")), text("what do ya want for nothing?"))))
+
+println(
+  hex(
+    hash.hmac(
+      hash.hmacKey(array.init(131, { _ -> UInt8.fromInt(170) }))
+      text("Test Using Larger Than Block-Size Key - Hash Key First")
+    )
+  )
+)
+
+-- PBKDF2-HMAC-SHA-256 of "password" and "salt", in 1 and 4096 rounds.
+println(hex(hash.pbkdf2(text("password"), text("salt"), 1)))
+println(hex(hash.pbkdf2(text("password"), text("salt"), 4096)))
+
+-- RFC 4648's base64 examples.
+println(list.map(["", "f", "fo", "foo", "foob", "fooba", "foobar"], { s -> scram.base64(text(s)) }))
+println(scram.fromBase64("Zm9vYmFy"))
+println(scram.fromBase64("Zm9vYg=="))
+println(scram.fromBase64("Zm9v!"))
+
+-- RFC 7677's example exchange: the client's messages, and the server's final message checked.
+def nonce = "rOprNGfwEbeRWgbNEkqO"
+
+def serverFirst = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+
+println(scram.start("user", nonce))
+
+match scram.answer("user", "pencil", nonce, serverFirst)
+  | #some(final, expected) ->
+    println(final)
+    println(scram.verify("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", expected))
+    println(scram.verify("v=AAAATRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", expected))
+    println(scram.verify("e=invalid-proof", expected))
+  | e -> println(e)
+
+-- A server whose nonce doesn't extend the client's.
+println(scram.answer("user", "pencil", nonce, "r=somethingElse,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"))

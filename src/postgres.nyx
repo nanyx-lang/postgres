@@ -1,0 +1,451 @@
+--| A client for PostgreSQL, written over the `Tcp` context a host provides, so it runs under any host
+  that provides it: the console host and the HTTP host under `nanyx run`.
+
+  [`connect`] opens a connection and signs in, with SCRAM-SHA-256, PostgreSQL's default, or a
+  password sent as it is when the server asks for that. [`query`] runs a statement with parameters,
+  `$1`, `$2` and so on, and gives its rows; [`execute`] runs one and gives how many rows it changed;
+  [`script`] runs several statements, with no parameters, such as a schema. Each gives its answer,
+  or why there is none as a [`PostgresError`]: an error PostgreSQL sends back is a [`ServerError`],
+  with its SQLSTATE code, and nothing crashes the program. The connection isn't encrypted: TLS
+  isn't supported yet.
+export module postgres
+
+export value (Value)
+export wire (Column)
+
+import (
+  nanyx/async as (Async)
+  nanyx/collections
+  nanyx/random as random & (Random)
+  nanyx/tcp as tcp & (Connection, Tcp)
+  scram as scram
+  value as value & (Value)
+  wire as wire & (Column, Message)
+)
+
+--| A connection to a PostgreSQL server, signed in, which [`connect`] opens and [`close`] closes.
+  It also holds what the server said about itself as it started, such as its `server_version`.
+export type Client = private (
+  connection: Connection
+  settings: Settings
+  parameters: list((string, string))
+)
+
+--| The server `client` is connected to, the user and the database, such as
+  `postgres://postgres@localhost:5432/postgres`, with no password.
+export def Client.toString: Client -> string = { client ->
+  def s = client.settings
+  "postgres://{s.user}@{s.host}:{s.port}/{s.database}"
+}
+
+--| An error PostgreSQL sent back: how severe it is, such as `ERROR` or `FATAL`; its SQLSTATE
+  code, such as `23505` for a unique key that a row would repeat; its message; and its detail and
+  hint, when it has them.
+export type ServerError = (
+  severity: string
+  code: string
+  message: string
+  detail: #some(string) | #none
+  hint: #some(string) | #none
+)
+
+--| Why there is no answer: the connection couldn't be made or failed (with what the system said),
+  PostgreSQL sent an error back, the server asked to check the password in a way this client
+  doesn't support (its name), what came back isn't the protocol or isn't what was asked for, the
+  server closed the connection, or the task it was waited on in was cancelled.
+export type PostgresError =
+  | #connectionFailed(string)
+  | #serverError(ServerError)
+  | #unsupportedAuthentication(string)
+  | #malformed(string)
+  | #closed
+  | #cancelled
+
+--| Where a server is and who signs in to it: the host and port, such as `"localhost"` and `5432`,
+  the user and their password, and the database.
+export type Settings = (host: string, port: int, user: string, password: string, database: string)
+
+--| A row: each column's name and its value, in the order of the statement's columns.
+export type Row = list((string, Value))
+
+--| What a statement gave: its columns, its rows and its command tag, such as `SELECT 2` or
+  `INSERT 0 1`. A statement that gives no rows, such as an `UPDATE`, has no columns.
+export type Result = (columns: list(Column), rows: list(Row), command: string)
+
+--| The value of the column `name` of `row`, or `#notFound` when it has no such column.
+export def get: Row, string -> #some(Value) | #notFound = { row, name ->
+  match list.find(row, { (column, _) -> column == name })
+    | #some(_, v) -> #some(v)
+    | #notFound -> #notFound
+}
+
+--| What the server said about `name` as it started, such as `server_version` or `TimeZone`, or
+  `#notFound`.
+export def parameter: Client, string -> #some(string) | #notFound = { client, name ->
+  match list.find(client.parameters, { (key, _) -> key == name })
+    | #some(_, v) -> #some(v)
+    | #notFound -> #notFound
+}
+
+--| How many bytes are read at a time.
+def chunkSize: int = 65536
+
+--| `error`, a `Tcp` failure, as a [`PostgresError`].
+def fromTcp: tcp.TcpError -> PostgresError = {
+  | #connectionFailed(message) -> #connectionFailed(message)
+  | #cancelled -> #cancelled
+  | #other(message) -> #connectionFailed(message)
+}
+
+--| The value of the field `code` of an error's `fields`.
+def field: list((string, string)), string -> #some(string) | #none = { fields, code ->
+  match list.find(fields, { (key, _) -> key == code })
+    | #some(_, v) -> #some(v)
+    | #notFound -> #none
+}
+
+--| The error the fields of an error message, `fields`, describe.
+def serverError: list((string, string)) -> PostgresError = { fields ->
+  def text = { code ->
+    match field(fields, code)
+      | #some(v) -> v
+      | #none -> ""
+  }
+
+  #serverError(
+    ServerError(
+      severity = text("S")
+      code = text("C")
+      message = text("M")
+      detail = field(fields, "D")
+      hint = field(fields, "H")
+    )
+  )
+}
+
+--| What has been read from a connection and not yet used: the bytes, and where the next message in
+  them starts.
+type Reader = (connection: Connection, kept: Array(UInt8), at: int)
+
+--| A reader of `connection` that has read nothing yet.
+def readerOf: Connection -> Reader = { connection ->
+  Reader(connection = connection, kept = Array[], at = 0)
+}
+
+--| The next message from the server that matters to the client, and the reader after it, reading
+  more until it is whole. A notice, and a notification no `LISTEN` asked for, are skipped.
+def next: [Async, Tcp] Reader -> #some(Message, Reader) | PostgresError = { reader ->
+  match wire.parse(reader.kept, reader.at)
+    | #message(#notice(_), after) -> next(reader with (at = after))
+    | #message(#notification(_, _, _), after) -> next(reader with (at = after))
+    | #message(message, after) -> #some(message, reader with (at = after))
+    | #malformed(why) -> #malformed(why)
+    | #incomplete ->
+      match tcp.read(reader.connection, chunkSize)
+        | #some(more) ->
+          if array.isEmpty(more) then #closed else
+            def kept = Array[...array.skip(reader.kept, reader.at), ...more]
+            next(reader with (kept = kept, at = 0))
+        | e -> fromTcp(e)
+}
+
+--| Writes `bytes` to the connection `reader` reads.
+def send: [Async, Tcp] Reader, Array(UInt8) -> #ok | PostgresError = { reader, bytes ->
+  match tcp.write(reader.connection, bytes)
+    | #ok -> #ok
+    | e -> fromTcp(e)
+}
+
+-- Signing in
+
+--| A fresh nonce for SCRAM: 24 random bytes, in base64.
+def nonce: [Random] () -> string = { _ ->
+  def word = { _ ->
+    def drawn = bits()
+    list.map([0..<8], { i -> UInt8.fromInt(int.bitAnd(int.shiftRightUnsigned(drawn, i * 8), 255)) })
+  }
+
+  scram.base64(array.fromList(list.flatMap([0..<3], word)))
+}
+
+--| The text of the bytes of a SASL message, `data`.
+def saslText: Array(UInt8) -> #some(string) | PostgresError = { data ->
+  match string.fromUtf8(data)
+    | #some(text) -> #some(text)
+    | #invalidUtf8 -> #malformed("a SASL message isn't UTF-8")
+}
+
+--| Signs in with SCRAM-SHA-256, as `settings` say, once the server has asked for it.
+def scramSignIn
+  : [Async, Random, Tcp] Reader, Settings -> #some(Reader) | PostgresError
+  = { reader, settings ->
+    def clientNonce = nonce()
+
+    match send(reader, wire.saslInitial("SCRAM-SHA-256", scram.start("", clientNonce)))
+      | #ok ->
+        match next(reader)
+          | #some(#authentication(#saslContinue(data)), afterFirst) ->
+            match saslText(data)
+              | #some(first) ->
+                match scram.answer("", settings.password, clientNonce, first)
+                  | #some(final, expected) ->
+                    match send(afterFirst, wire.saslResponse(final))
+                      | #ok -> scramFinal(afterFirst, expected)
+                      | e -> e
+                  | #malformed(why) -> #malformed(why)
+              | e -> e
+          | #some(#error(fields), _) -> serverError(fields)
+          | #some(other, _) -> #malformed("the server answered SCRAM's first message with {other}")
+          | e -> e
+      | e -> e
+  }
+
+--| The reader after the server's final SCRAM message, once it shows the server knows the password,
+  whose signature is `expected`.
+def scramFinal
+  : [Async, Tcp] Reader, Array(UInt8) -> #some(Reader) | PostgresError
+  = { reader, expected ->
+    match next(reader)
+      | #some(#authentication(#saslFinal(data)), after) ->
+        match saslText(data)
+          | #some(final) ->
+            match scram.verify(final, expected)
+              | #ok -> #some(after)
+              | #malformed(why) -> #malformed(why)
+          | e -> e
+      | #some(#error(fields), _) -> serverError(fields)
+      | #some(other, _) -> #malformed("the server answered SCRAM's final message with {other}")
+      | e -> e
+  }
+
+--| The client, once the server has said it is ready, from the messages `reader` reads next, with
+  `parameters`, those the server has said about itself so far, last first.
+def started
+  : [Async, Random, Tcp] Reader, Settings, list((string, string)) -> #some(Client) | PostgresError
+  = { reader, settings, parameters ->
+    match next(reader)
+      | #some(#authentication(#ok), after) -> started(after, settings, parameters)
+      | #some(#authentication(#cleartext), after) ->
+        match send(after, wire.password(settings.password))
+          | #ok -> started(after, settings, parameters)
+          | e -> e
+      | #some(#authentication(#sasl(mechanisms)), after) ->
+        if list.contains(mechanisms, "SCRAM-SHA-256") then
+          match scramSignIn(after, settings)
+            | #some(signedIn) -> started(signedIn, settings, parameters)
+            | e -> e
+        else #unsupportedAuthentication(string.join(mechanisms, ", "))
+      | #some(#authentication(#md5(_)), _) -> #unsupportedAuthentication("md5")
+      | #some(#authentication(other), _) -> #unsupportedAuthentication("{other}")
+      | #some(#parameterStatus(name, v), after) -> started(
+        after
+        settings
+        [(name, v), ...parameters]
+      )
+      | #some(#backendKeyData(_, _), after) -> started(after, settings, parameters)
+      | #some(#readyForQuery(_), after) ->
+        #some(
+          Client(
+            connection = after.connection
+            settings = settings
+            parameters = list.reverse(parameters)
+          )
+        )
+      | #some(#error(fields), _) -> serverError(fields)
+      | #some(other, _) -> #malformed("the server sent {other} as the session started")
+      | e -> e
+  }
+
+--| Opens a connection to the server `settings` name and signs in, such as
+  `connect((host = "localhost", port = 5432, user = "postgres", password = "secret", database = "postgres"))`.
+export def connect: [Async, Random, Tcp] Settings -> #some(Client) | PostgresError = { settings ->
+  match tcp.connect(settings.host, settings.port)
+    | #some(connection) ->
+      def reader = readerOf(connection)
+
+      match send(reader, wire.startup(settings.user, settings.database))
+        | #ok ->
+          match started(reader, settings, [])
+            | #some(client) -> #some(client)
+            | e ->
+              tcp.close(connection)
+              e
+        | e ->
+          tcp.close(connection)
+          e
+    | e -> fromTcp(e)
+}
+
+--| Ends the session and closes the connection.
+export def close: [Async, Tcp] Client -> () = { client ->
+  ignore(tcp.write(client.connection, wire.terminate))
+  tcp.close(client.connection)
+}
+
+-- Running statements
+
+--| The row whose fields are `fields`, of the statement's `columns`, or why it can't be read.
+def rowOf
+  : list(Column), list(#some(Array(UInt8)) | #null) -> #some(Row) | #malformed(string)
+  = { columns, fields ->
+    if list.length(columns) != list.length(fields) then #malformed(
+      "a row's fields aren't its columns"
+    ) else
+      def values = list.map(
+        list.zip(columns, fields)
+        { (column, f) ->
+          match f
+            | #null -> #some(#null)
+            | #some(bytes) -> value.decode(column.typeOid, bytes)
+        }
+      )
+
+      match list.find(
+        values
+        { v -> match v
+            | #malformed(_) -> true
+            | _ -> false
+        }
+      )
+        | #some(#malformed(why)) -> #malformed(why)
+        | _ ->
+          #some(
+            list.zip(
+              list.map(columns, { c -> c.name })
+              list.filterMap(
+                values
+                { v -> match v
+                    | #some(x) -> #some(x)
+                    | _ -> #skip
+                }
+              )
+            )
+          )
+  }
+
+--| What is read of a statement's results as their messages come: those finished, last first, the
+  columns and rows, last first, of the one coming, and the errors the server sent, in order.
+type Reading = (
+  done: list(Result)
+  columns: list(Column)
+  rows: list(Row)
+  failed: list(PostgresError)
+)
+
+--| What the messages `reader` reads give, up to the server's saying it is ready again, after
+  `reading`: each statement's result, in order, or the first error.
+def results
+  : [Async, Tcp] Reader, Reading -> #some(list(Result), Reader) | PostgresError
+  = { reader, reading ->
+    match next(reader)
+      | #some(#readyForQuery(_), after) ->
+        match reading.failed
+          | [] -> #some(list.reverse(reading.done), after)
+          | [e, ...] -> failed(e)
+      | #some(#rowDescription(columns), after) -> results(
+        after
+        reading with (columns = columns, rows = [])
+      )
+      | #some(#dataRow(fields), after) ->
+        match rowOf(reading.columns, fields)
+          | #some(row) -> results(after, reading with (rows = [row, ...reading.rows]))
+          | #malformed(why) -> results(
+            after
+            reading with (failed = reading.failed ++ [#malformed(why)])
+          )
+      | #some(#commandComplete(tag), after) ->
+        def result = Result(
+          columns = reading.columns
+          rows = list.reverse(reading.rows)
+          command = tag
+        )
+
+        results(after, reading with (done = [result, ...reading.done], columns = [], rows = []))
+      | #some(#emptyQuery, after) -> results(after, reading)
+      | #some(#error(fields), after) ->
+        results(after, reading with (failed = reading.failed ++ [serverError(fields)]))
+      | #some(#parseComplete, after) -> results(after, reading)
+      | #some(#bindComplete, after) -> results(after, reading)
+      | #some(#noData, after) -> results(after, reading)
+      | #some(#parameterStatus(_, _), after) -> results(after, reading)
+      | #some(other, _) -> #malformed("the server sent {other} for a statement")
+      | e -> e
+  }
+
+--| `error`, as the answer of [`results`].
+def failed: PostgresError -> #some(list(Result), Reader) | PostgresError = { error ->
+  error
+}
+
+--| Nothing read yet.
+def nothingRead: Reading = Reading(done = [], columns = [], rows = [], failed = [])
+
+--| Sends `bytes`, the messages of a query, and gives what the server sends back for them.
+def run
+  : [Async, Tcp] Client, Array(UInt8) -> #some(list(Result)) | PostgresError
+  = { client, bytes ->
+    def reader = readerOf(client.connection)
+
+    match send(reader, bytes)
+      | #ok ->
+        match results(reader, nothingRead)
+          | #some(done, _) -> #some(done)
+          | e -> e
+      | e -> e
+  }
+
+--| Runs `sql`, one statement, with `parameters` for its `$1`, `$2` and so on, in order, and gives
+  its rows: `query(client, "SELECT name FROM people WHERE age > $1", [#int(40)])`. A parameter is
+  sent apart from the statement, so a value needs no quoting and can't change what the statement
+  does.
+export def query
+  : [Async, Tcp] Client, string, list(Value) -> #some(Result) | PostgresError
+  = { client, sql, parameters ->
+    def encoded = list.map(parameters, value.encode)
+
+    def bytes = Array[
+      ...wire.parseStatement(sql, list.map(encoded, { (typeOid, _) -> typeOid }))
+      ...wire.bind(list.map(encoded, { (_, v) -> v }))
+      ...wire.describePortal
+      ...wire.execute
+      ...wire.sync
+    ]
+
+    match run(client, bytes)
+      | #some(done) ->
+        match done
+          | [result, ...] -> #some(result)
+          | [] -> #some(Result(columns = [], rows = [], command = ""))
+      | e -> e
+  }
+
+--| Runs `sql`, one statement, with `parameters`, as [`query`] does, and gives how many rows it
+  inserted, changed, deleted or gave, as its command tag says, or 0 for a statement whose tag has
+  no count, such as `CREATE TABLE`.
+export def execute
+  : [Async, Tcp] Client, string, list(Value) -> #some(int) | PostgresError
+  = { client, sql, parameters ->
+    match query(client, sql, parameters)
+      | #some(result) -> #some(count(result))
+      | e -> e
+  }
+
+--| How many rows `result`'s command tag says its statement inserted, changed, deleted or gave, such
+  as 3 for `UPDATE 3`, or 0 for a tag with no count.
+export def count: Result -> int = { result ->
+  match list.last(string.split(result.command, on = " "))
+    | #some(last) ->
+      match int.fromString(last)
+        | #some(n) -> n
+        | #invalidInt -> 0
+    | #empty -> 0
+}
+
+--| Runs `sql`, any number of statements separated by `;`, with no parameters, and gives each one's
+  result, in order. Unless the statements say otherwise, they run in one transaction, so an error
+  in one undoes those before it.
+export def script
+  : [Async, Tcp] Client, string -> #some(list(Result)) | PostgresError
+  = { client, sql ->
+    run(client, wire.query(sql))
+  }

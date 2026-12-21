@@ -1,0 +1,131 @@
+--| PostgreSQL's values, as a client sends and is sent them: [`Value`] has a case for each kind of
+  type a program most often reads, and keeps any other type's value as the text PostgreSQL writes
+  it in, with its type's OID.
+
+  [`decode`] reads a column's value from the text PostgreSQL sends for it, and [`encode`] writes a
+  parameter's. [`typeOf`] gives the type a value is of, as a fake server describes a column.
+export module value
+
+import nanyx/collections
+
+--| A value of a column or a parameter. A `#numeric` and a `#json` are their text, such as `"1.50"`
+  and `"[1, 2]"`, which are `numeric` and `json` or `jsonb`. A `#text` is any of the string
+  types, `text`, `varchar`, `char` and `name`. A value of any other type, such as a `timestamptz`, a
+  `uuid` or an array, is `#other`, with its type's OID and its text, such as
+  `#other(2950, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")`.
+export type Value =
+  | #null
+  | #bool(bool)
+  | #int(int)
+  | #float(float)
+  | #numeric(string)
+  | #text(string)
+  | #bytes(Array(UInt8))
+  | #json(string)
+  | #other(int, string)
+
+--| The value of the column of type `typeOid` whose text is `bytes`, or `#malformed` when they
+  aren't UTF-8.
+export def decode: int, Array(UInt8) -> #some(Value) | #malformed(string) = { typeOid, bytes ->
+  match string.fromUtf8(bytes)
+    | #invalidUtf8 -> #malformed("a value of type {typeOid} isn't UTF-8")
+    | #some(text) -> #some(fromText(typeOid, text))
+}
+
+--| The value of type `typeOid` whose text is `text`.
+def fromText: int, string -> Value = { typeOid, text ->
+  def other = #other(typeOid, text)
+
+  if typeOid == 16
+    then #bool(text == "t")
+    else if typeOid == 20 or typeOid == 21 or typeOid == 23 or typeOid == 26 then
+      match int.fromString(text)
+        | #some(n) -> #int(n)
+        | #invalidInt -> other
+    else if typeOid == 700 or typeOid == 701 then
+      match float.fromString(text)
+        | #some(x) -> #float(x)
+        | #invalidFloat -> other
+    else if typeOid == 1700
+      then #numeric(text)
+      else if typeOid == 25 or typeOid == 1043 or typeOid == 1042 or typeOid == 19 or typeOid == 18
+        then #text(text)
+        else if typeOid == 114 or typeOid == 3802
+          then #json(text)
+          else if typeOid == 17 then
+            match fromHex(text)
+              | #some(bytes) -> #bytes(bytes)
+              | #invalidHex -> other
+          else other
+}
+
+--| The value of a hex digit's character code, or -1.
+def hexDigit: int -> int = { c ->
+  if c >= 48 and c <= 57
+    then c - 48
+    else if c >= 97 and c <= 102 then c - 87 else if c >= 65 and c <= 70 then c - 55 else -1
+}
+
+--| The bytes of `text`, a `bytea` in PostgreSQL's hex format, `\x` then two digits a byte.
+def fromHex: string -> #some(Array(UInt8)) | #invalidHex = { text ->
+  def codes = array.fromList(list.map(array.toList(string.toUtf8(text)), UInt8.toInt))
+  def length = array.length(codes)
+
+  def at = { i ->
+    match array.at(codes, i)
+      | #some(c) -> c
+      | #notFound -> 0
+  }
+
+  if length < 2 or at(0) != 92 or at(1) != 120 or length % 2 != 0 then #invalidHex else
+    def digits = list.map([0..<length - 2], { i -> hexDigit(at(i + 2)) })
+
+    if list.any(digits, { d -> d < 0 }) then #invalidHex else
+      #some(
+        array.fromList(
+          list.map(
+            [0..<(length - 2) // 2]
+            { i ->
+              UInt8.fromInt(hexDigit(at(2 + i * 2)) * 16 + hexDigit(at(3 + i * 2)))
+            }
+          )
+        )
+      )
+}
+
+--| `bytes` in PostgreSQL's hex format for a `bytea`.
+def toHex: Array(UInt8) -> string = { bytes ->
+  array.fold(bytes, "\\x", { written, b -> written ++ "{UInt8.toInt(b):02x}" })
+}
+
+--| The type OID and the text, or `#null`, that send `value` as a parameter. A string, a `#numeric`
+  and a `#json` are sent with no type, so that PostgreSQL takes the type the statement needs,
+  such as a `uuid`'s or a `jsonb`'s.
+export def encode: Value -> (int, (#some(Array(UInt8)) | #null)) = { value ->
+  def text = { typeOid, written -> (typeOid, #some(string.toUtf8(written))) }
+
+  match value
+    | #null -> (0, #null)
+    | #bool(b) -> text(16, if b then "t" else "f")
+    | #int(n) -> text(20, "{n}")
+    | #float(x) -> text(701, "{x}")
+    | #numeric(written) -> text(0, written)
+    | #text(written) -> text(0, written)
+    | #bytes(bytes) -> text(17, toHex(bytes))
+    | #json(written) -> text(0, written)
+    | #other(typeOid, written) -> text(typeOid, written)
+}
+
+--| The OID of the type `value` is of: `int8` for an `#int`, `float8` for a `#float`, `jsonb` for a
+  `#json` and `text` for a `#text` or `#null`.
+export def typeOf: Value -> int = {
+  | #null -> 25
+  | #bool(_) -> 16
+  | #int(_) -> 20
+  | #float(_) -> 701
+  | #numeric(_) -> 1700
+  | #text(_) -> 25
+  | #bytes(_) -> 17
+  | #json(_) -> 3802
+  | #other(typeOid, _) -> typeOid
+}

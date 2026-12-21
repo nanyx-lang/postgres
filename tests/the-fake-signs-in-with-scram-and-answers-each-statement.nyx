@@ -18,7 +18,7 @@ def answer: string, list(Value) -> Answer = { sql, parameters ->
   match sql
     | "SELECT name, age FROM people WHERE age > $1" ->
       #rows(["name", "age"], [[#text("Grace"), #int(85)], [#text("Linus"), #null]])
-    | "INSERT INTO people (name) VALUES ($1)" -> #done("INSERT 0 {list.length(parameters)}")
+    | "INSERT INTO people (name) VALUES ($1)" -> #done("INSERT 0 {parameters \length}")
     | _ -> #error("42601", "syntax error at or near \"{sql}\", given {parameters}")
 }
 
@@ -33,9 +33,7 @@ def run: [Async, Console, Random, Tcp] () -> () = { _ ->
           println(result.command)
           println(result.columns)
 
-          println(
-            list.map(result.rows, { row -> (postgres.get(row, "name"), postgres.get(row, "age")) })
-          )
+          println(result.rows \map { row -> (postgres.get(row, "name"), postgres.get(row, "age")) })
 
           println(postgres.count(result))
         | e -> println(e)

@@ -1,15 +1,16 @@
---| SHA-256 and what SCRAM builds on it: [`sha256`], [`hmac`] and [`pbkdf2`], each on bytes.
+--| SHA-256 (FIPS 180-4) and what SCRAM builds on it: [`sha256`], [`hmac`] and [`pbkdf2`], each on
+  bytes. A 32-bit word is kept in an `int`, its low 32 bits, and arithmetic on words wraps there.
 export module hash
 
 import nanyx/collections.mutable
 
 --| The low 32 bits of an `int`.
-def mask: int = 4294967295
+def mask: int = 0xffffffff
 
 --| `x`, a 32-bit word, turned `n` bits towards the low end, the bits that fall off coming in at the
   high end.
 def rotate: int, int -> int = { x, n ->
-  int.bitOr(int.shiftRightUnsigned(x, n), int.bitAnd(int.shiftLeft(x, 32 - n), mask))
+  x \int.shiftRightUnsigned(n) \int.bitOr(x \int.shiftLeft(32 - n) \int.bitAnd(mask))
 }
 
 --| `x + y`, kept to 32 bits.
@@ -17,224 +18,202 @@ def add: int, int -> int = { x, y ->
   int.bitAnd(x + y, mask)
 }
 
+--| `x`, `y` and `z` combined with exclusive or.
+def xor3: int, int, int -> int = { x, y, z ->
+  x \int.bitXor(y) \int.bitXor(z)
+}
+
 --| The round constants: the first 32 bits of the fractional parts of the cube roots of the first 64
   primes.
 def constants: Array(int) = Array[
-  1116352408
-  1899447441
-  3049323471
-  3921009573
-  961987163
-  1508970993
-  2453635748
-  2870763221
-  3624381080
-  310598401
-  607225278
-  1426881987
-  1925078388
-  2162078206
-  2614888103
-  3248222580
-  3835390401
-  4022224774
-  264347078
-  604807628
-  770255983
-  1249150122
-  1555081692
-  1996064986
-  2554220882
-  2821834349
-  2952996808
-  3210313671
-  3336571891
-  3584528711
-  113926993
-  338241895
-  666307205
-  773529912
-  1294757372
-  1396182291
-  1695183700
-  1986661051
-  2177026350
-  2456956037
-  2730485921
-  2820302411
-  3259730800
-  3345764771
-  3516065817
-  3600352804
-  4094571909
-  275423344
-  430227734
-  506948616
-  659060556
-  883997877
-  958139571
-  1322822218
-  1537002063
-  1747873779
-  1955562222
-  2024104815
-  2227730452
-  2361852424
-  2428436474
-  2756734187
-  3204031479
-  3329325298
+  0x428a2f98
+  0x71374491
+  0xb5c0fbcf
+  0xe9b5dba5
+  0x3956c25b
+  0x59f111f1
+  0x923f82a4
+  0xab1c5ed5
+  0xd807aa98
+  0x12835b01
+  0x243185be
+  0x550c7dc3
+  0x72be5d74
+  0x80deb1fe
+  0x9bdc06a7
+  0xc19bf174
+  0xe49b69c1
+  0xefbe4786
+  0x0fc19dc6
+  0x240ca1cc
+  0x2de92c6f
+  0x4a7484aa
+  0x5cb0a9dc
+  0x76f988da
+  0x983e5152
+  0xa831c66d
+  0xb00327c8
+  0xbf597fc7
+  0xc6e00bf3
+  0xd5a79147
+  0x06ca6351
+  0x14292967
+  0x27b70a85
+  0x2e1b2138
+  0x4d2c6dfc
+  0x53380d13
+  0x650a7354
+  0x766a0abb
+  0x81c2c92e
+  0x92722c85
+  0xa2bfe8a1
+  0xa81a664b
+  0xc24b8b70
+  0xc76c51a3
+  0xd192e819
+  0xd6990624
+  0xf40e3585
+  0x106aa070
+  0x19a4c116
+  0x1e376c08
+  0x2748774c
+  0x34b0bcb5
+  0x391c0cb3
+  0x4ed8aa4a
+  0x5b9cca4f
+  0x682e6ff3
+  0x748f82ee
+  0x78a5636f
+  0x84c87814
+  0x8cc70208
+  0x90befffa
+  0xa4506ceb
+  0xbef9a3f7
+  0xc67178f2
 ]
 
---| The state SHA-256 starts from.
+--| The state SHA-256 starts from: the first 32 bits of the fractional parts of the square roots of
+  the first 8 primes.
 def initial: Array(int) = Array[
-  1779033703
-  3144134277
-  1013904242
-  2773480762
-  1359893119
-  2600822924
-  528734635
-  1541459225
+  0x6a09e667
+  0xbb67ae85
+  0x3c6ef372
+  0xa54ff53a
+  0x510e527f
+  0x9b05688c
+  0x1f83d9ab
+  0x5be0cd19
 ]
 
---| The element at `i` of `xs`, which has one there.
-def at: Array(int), int -> int = { xs, i ->
-  match array.at(xs, i)
-    | #some(x) -> x
-    | #notFound -> 0
+--| The word at `i` of `words`, which has one there.
+def wordAt: Array(int), int -> int = { words, i ->
+  words \at(i) ?? 0
 }
 
 --| The byte at `i` of `bytes`, or 0 past its end.
 def byteAt: Array(UInt8), int -> int = { bytes, i ->
-  match array.at(bytes, i)
-    | #some(byte) -> UInt8.toInt(byte)
-    | #notFound -> 0
+  UInt8.toInt(bytes \at(i) ?? 0)
+}
+
+--| The 32-bit word whose bytes, high byte first, are the four at `at` of `bytes`.
+def bigEndianAt: Array(UInt8), int -> int = { bytes, at ->
+  [0..<4] \fold(0) { word, i -> word \int.shiftLeft(8) \int.bitOr(byteAt(bytes, at + i)) }
 }
 
 --| The 64 words of the schedule of the block at `offset` of `bytes`.
 def schedule: Array(UInt8), int -> Array(int) = { bytes, offset ->
   memory {
     def w: MArray(int) = MArray.create(64)
-    fillWords(w, bytes, offset, 0)
+    def get = { i -> w \at(i) ?? 0 }
+
+    for 0..<16 | i -> ignore(w \set(i, bigEndianAt(bytes, offset + i * 4)))
+
+    for 16..<64 | i ->
+      def s0 = xor3(
+        rotate(get(i - 15), 7)
+        rotate(get(i - 15), 18)
+        get(i - 15) \int.shiftRightUnsigned(3)
+      )
+
+      def s1 = xor3(
+        rotate(get(i - 2), 17)
+        rotate(get(i - 2), 19)
+        get(i - 2) \int.shiftRightUnsigned(10)
+      )
+
+      ignore(w \set(i, add(add(get(i - 16), s0), add(get(i - 7), s1))))
+
     MArray.toArray(w)
   }
 }
 
---| `w`, from word `i` on, as the schedule of the block at `offset` of `bytes` has them.
-def fillWords: [Memory] MArray(int), Array(UInt8), int, int -> () = { w, bytes, offset, i ->
-  if i < 16 then
-    def at4 = offset + i * 4
-
-    ignore(
-      MArray.set(
-        w
-        i
-        int.bitOr(
-          int.bitOr(
-            int.shiftLeft(byteAt(bytes, at4), 24)
-            int.shiftLeft(byteAt(bytes, at4 + 1), 16)
-          )
-          int.bitOr(int.shiftLeft(byteAt(bytes, at4 + 2), 8), byteAt(bytes, at4 + 3))
-        )
-      )
-    )
-
-    fillWords(w, bytes, offset, i + 1)
-  else if i < 64 then
-    def w2 = wordOf(w, i - 2)
-    def w15 = wordOf(w, i - 15)
-    def s0 = int.bitXor(int.bitXor(rotate(w15, 7), rotate(w15, 18)), int.shiftRightUnsigned(w15, 3))
-    def s1 = int.bitXor(int.bitXor(rotate(w2, 17), rotate(w2, 19)), int.shiftRightUnsigned(w2, 10))
-    ignore(MArray.set(w, i, add(add(wordOf(w, i - 16), s0), add(wordOf(w, i - 7), s1))))
-    fillWords(w, bytes, offset, i + 1)
-  else ()
-}
-
---| The word at `i` of `w`.
-def wordOf: [Memory] MArray(int), int -> int = { w, i ->
-  match MArray.at(w, i)
-    | #some(x) -> x
-    | #notFound -> 0
-}
-
---| `state` after the block at `offset` of `bytes`.
-def compress: Array(int), Array(UInt8), int -> Array(int) = { state, bytes, offset ->
-  def w = schedule(bytes, offset)
-
-  def after = rounds(
-    w
-    0
-    at(state, 0)
-    at(state, 1)
-    at(state, 2)
-    at(state, 3)
-    at(state, 4)
-    at(state, 5)
-    at(state, 6)
-    at(state, 7)
-  )
-
-  array.init(8, { i -> add(at(state, i), at(after, i)) })
-}
-
---| The working variables after rounds `t` to 63 of the schedule `w`.
+--| The working variables after rounds `t` to 63 of the schedule `w`. They are parameters rather
+  than a record, so that a round allocates nothing.
 def rounds
   : Array(int), int, int, int, int, int, int, int, int, int -> Array(int)
   = { w, t, a, b, c, d, e, f, g, h ->
     if t == 64 then Array[a, b, c, d, e, f, g, h] else
-      def s1 = int.bitXor(int.bitXor(rotate(e, 6), rotate(e, 11)), rotate(e, 25))
+      def s1 = xor3(rotate(e, 6), rotate(e, 11), rotate(e, 25))
       def choice = int.bitXor(int.bitAnd(e, f), int.bitAnd(int.bitXor(e, mask), g))
-      def t1 = add(add(add(h, s1), add(choice, at(constants, t))), at(w, t))
-      def s0 = int.bitXor(int.bitXor(rotate(a, 2), rotate(a, 13)), rotate(a, 22))
-      def majority = int.bitXor(int.bitXor(int.bitAnd(a, b), int.bitAnd(a, c)), int.bitAnd(b, c))
-      def t2 = add(s0, majority)
-      rounds(w, t + 1, add(t1, t2), a, b, c, add(d, t1), e, f, g)
+      def t1 = add(add(add(h, s1), add(choice, wordAt(constants, t))), wordAt(w, t))
+      def s0 = xor3(rotate(a, 2), rotate(a, 13), rotate(a, 22))
+      def majority = xor3(int.bitAnd(a, b), int.bitAnd(a, c), int.bitAnd(b, c))
+      rounds(w, t + 1, add(t1, add(s0, majority)), a, b, c, add(d, t1), e, f, g)
   }
+
+--| `state` after the block at `offset` of `bytes`.
+def compress: Array(int), Array(UInt8), int -> Array(int) = { state, bytes, offset ->
+  def word = { i -> wordAt(state, i) }
+
+  def after = rounds(
+    schedule(bytes, offset)
+    0
+    word(0)
+    word(1)
+    word(2)
+    word(3)
+    word(4)
+    word(5)
+    word(6)
+    word(7)
+  )
+
+  after \array.zip(state) \map { (x, y) -> add(x, y) }
+}
 
 --| `bytes`, padded to a whole number of 64-byte blocks: a 1 bit, zeros, and the length in bits of
   them and the `before` bytes hashed before them.
 def padded: int, Array(UInt8) -> Array(UInt8) = { before, bytes ->
-  def length = array.length(bytes)
+  def length = bytes \length
   def total = ((length + 8) // 64 + 1) * 64
   def bits = (before + length) * 8
 
-  array.init(
-    total
-    { i ->
-      def byte = if i < length
-        then byteAt(bytes, i)
-        else if i == length
-          then 128
-          else if i >= total - 8
-            then int.bitAnd(int.shiftRightUnsigned(bits, (total - 1 - i) * 8), 255)
-            else 0
+  array.init(total) { i ->
+    def byte = if
+      | i < length -> byteAt(bytes, i)
+      | i == length -> 0x80
+      | i >= total - 8 -> bits \int.shiftRightUnsigned((total - 1 - i) * 8) \int.bitAnd(0xff)
+      | else -> 0
 
-      UInt8.fromInt(byte)
-    }
-  )
+    UInt8.fromInt(byte)
+  }
 }
 
---| `state` after the blocks of `bytes` from `offset` on.
-def blocks: Array(int), Array(UInt8), int -> Array(int) = { state, bytes, offset ->
-  if offset >= array.length(bytes)
-    then state
-    else blocks(compress(state, bytes, offset), bytes, offset + 64)
+--| `state` after the blocks of `bytes`, a whole number of them.
+def blocks: Array(int), Array(UInt8) -> Array(int) = { state, bytes ->
+  [0..<bytes \length // 64] \fold(state) { s, block -> compress(s, bytes, block * 64) }
 }
 
 --| The 32 bytes of `state`'s words, high byte first.
 def bytesOf: Array(int) -> Array(UInt8) = { state ->
-  array.init(
-    32
-    { i ->
-      UInt8.fromInt(int.bitAnd(int.shiftRightUnsigned(at(state, i // 4), (3 - i % 4) * 8), 255))
-    }
-  )
+  array.init(32) { i ->
+    wordAt(state, i // 4) \int.shiftRightUnsigned((3 - i % 4) * 8) \int.bitAnd(0xff) \UInt8.fromInt
+  }
 }
 
 --| The SHA-256 digest of `bytes`, 32 bytes.
 export def sha256: Array(UInt8) -> Array(UInt8) = { bytes ->
-  bytesOf(blocks(initial, padded(0, bytes), 0))
+  bytesOf(blocks(initial, padded(0, bytes)))
 }
 
 --| A key made ready for [`hmac`]: the SHA-256 states after its inner and outer pads, so that each
@@ -243,42 +222,32 @@ export type HmacKey = private (inner: Array(int), outer: Array(int))
 
 --| `key`, made ready for [`hmac`]. A key longer than a block is hashed first, as HMAC says.
 export def hmacKey: Array(UInt8) -> HmacKey = { key ->
-  def short = if array.length(key) > 64 then sha256(key) else key
-
-  def padWith = { byte ->
-    array.init(64, { i -> UInt8.fromInt(int.bitXor(byteAt(short, i), byte)) })
-  }
-
-  HmacKey(inner = compress(initial, padWith(54), 0), outer = compress(initial, padWith(92), 0))
+  def short = if key \length > 64 then sha256(key) else key
+  def padWith = { pad -> array.init(64) { i -> UInt8.fromInt(int.bitXor(byteAt(short, i), pad)) } }
+  HmacKey(inner = compress(initial, padWith(0x36), 0), outer = compress(initial, padWith(0x5c), 0))
 }
 
 --| The HMAC-SHA-256 of `message` under `key`, 32 bytes.
 export def hmac: HmacKey, Array(UInt8) -> Array(UInt8) = { key, message ->
-  def inner = bytesOf(blocks(key.inner, padded(64, message), 0))
-  bytesOf(blocks(key.outer, padded(64, inner), 0))
+  def inner = bytesOf(blocks(key.inner, padded(64, message)))
+  bytesOf(blocks(key.outer, padded(64, inner)))
 }
 
 --| `xs` and `ys`, bytes of the same length, combined with exclusive or.
 export def xor: Array(UInt8), Array(UInt8) -> Array(UInt8) = { xs, ys ->
-  array.init(array.length(xs), { i -> UInt8.fromInt(int.bitXor(byteAt(xs, i), byteAt(ys, i))) })
+  array.init(xs \length) { i -> UInt8.fromInt(int.bitXor(byteAt(xs, i), byteAt(ys, i))) }
 }
 
 --| The first 32 bytes PBKDF2-HMAC-SHA-256 derives from `password` and `salt` in `iterations`
   rounds: what SCRAM-SHA-256 calls `Hi`.
 export def pbkdf2: Array(UInt8), Array(UInt8), int -> Array(UInt8) = { password, salt, iterations ->
   def key = hmacKey(password)
+  def first = hmac(key, Array[...salt, 0, 0, 0, 1])
 
-  def first = hmac(
-    key
-    Array[...salt, UInt8.fromInt(0), UInt8.fromInt(0), UInt8.fromInt(0), UInt8.fromInt(1)]
-  )
-
-  iterate(key, first, first, iterations - 1)
-}
-
---| `sum` after `left` more rounds, the last of which gave `last`.
-def iterate: HmacKey, Array(UInt8), Array(UInt8), int -> Array(UInt8) = { key, last, sum, left ->
-  if left <= 0 then sum else
+  def (_, sum) = [1..<iterations] \fold((first, first)) { (last, sum), _ ->
     def next = hmac(key, last)
-    iterate(key, next, xor(sum, next), left - 1)
+    (next, xor(sum, next))
+  }
+
+  sum
 }

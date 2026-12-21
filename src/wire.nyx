@@ -58,221 +58,220 @@ export type Parsed =
 
 --| `n` as one byte, its low eight bits.
 def octet: int -> UInt8 = { n ->
-  UInt8.fromInt(int.bitAnd(n, 255))
+  UInt8.fromInt(n \int.bitAnd(0xff))
 }
 
 --| `n` as two bytes, high byte first.
 export def int16: int -> Array(UInt8) = { n ->
-  Array[octet(int.shiftRight(n, 8)), octet(n)]
+  Array[octet(n \int.shiftRight(8)), octet(n)]
 }
 
 --| `n` as four bytes, high byte first.
 export def int32: int -> Array(UInt8) = { n ->
   Array[
-    octet(int.shiftRight(n, 24))
-    octet(int.shiftRight(n, 16))
-    octet(int.shiftRight(n, 8))
+    octet(n \int.shiftRight(24))
+    octet(n \int.shiftRight(16))
+    octet(n \int.shiftRight(8))
     octet(n)
   ]
 }
 
 --| `text` as UTF-8, ended with a zero byte.
 export def cstring: string -> Array(UInt8) = { text ->
-  Array[...string.toUtf8(text), octet(0)]
-}
-
---| The message of type `kind`, such as `Q`, with `body`: its type byte, its length and its body.
-def message: string, Array(UInt8) -> Array(UInt8) = { kind, body ->
-  Array[...string.toUtf8(kind), ...int32(array.length(body) + 4), ...body]
+  Array[...string.toUtf8(text), 0]
 }
 
 --| `parts`, one after another.
 def joined: list(Array(UInt8)) -> Array(UInt8) = { parts ->
-  array.fromList(list.flatMap(parts, array.toList))
+  parts \flatMap(array.toList) \array.fromList
+}
+
+--| `bytes`, after its length as four bytes, which counts them too.
+def counted: Array(UInt8) -> Array(UInt8) = { bytes ->
+  Array[...int32(bytes \length + 4), ...bytes]
+}
+
+--| The message of type `kind`, such as `Q`, made of `parts`: its type byte, its length and its body.
+def message: string, list(Array(UInt8)) -> Array(UInt8) = { kind, parts ->
+  Array[...string.toUtf8(kind), ...counted(joined(parts))]
 }
 
 --| The startup message, which opens a session as `user` on `database` with the protocol 3.0, and
   asks for text in UTF-8.
 export def startup: string, string -> Array(UInt8) = { user, database ->
-  def body = joined(
-    [
-      int32(196608)
-      cstring("user")
-      cstring(user)
-      cstring("database")
-      cstring(database)
-      cstring("client_encoding")
-      cstring("UTF8")
-      cstring("application_name")
-      cstring("nanyx.postgres")
-      Array[octet(0)]
-    ]
-  )
+  def parameters = [
+    ("user", user)
+    ("database", database)
+    ("client_encoding", "UTF8")
+    ("application_name", "nanyx.postgres")
+  ]
 
-  Array[...int32(array.length(body) + 4), ...body]
+  counted(
+    joined(
+      [int32(196608), ...parameters \flatMap { (name, v) -> [cstring(name), cstring(v)] }, Array[0]]
+    )
+  )
 }
 
 --| The password message, which sends `password` as it is, for the cleartext and MD5 methods.
 export def password: string -> Array(UInt8) = { text ->
-  message("p", cstring(text))
+  message("p", [cstring(text)])
 }
 
 --| The first SASL message: the `mechanism` chosen, and the client's first message, `data`.
 export def saslInitial: string, string -> Array(UInt8) = { mechanism, data ->
   def bytes = string.toUtf8(data)
-  message("p", joined([cstring(mechanism), int32(array.length(bytes)), bytes]))
+  message("p", [cstring(mechanism), int32(bytes \length), bytes])
 }
 
 --| A SASL message after the first, `data`.
 export def saslResponse: string -> Array(UInt8) = { data ->
-  message("p", string.toUtf8(data))
+  message("p", [string.toUtf8(data)])
 }
 
 --| The simple query `sql`, which may hold several statements.
 export def query: string -> Array(UInt8) = { sql ->
-  message("Q", cstring(sql))
+  message("Q", [cstring(sql)])
 }
 
 --| The unnamed statement `sql`, whose parameters `$1`, `$2` and so on have the types `typeOids`,
   0 for one the server is to work out.
 export def parseStatement: string, list(int) -> Array(UInt8) = { sql, typeOids ->
-  message(
-    "P"
-    joined([cstring(""), cstring(sql), int16(list.length(typeOids)), ...list.map(typeOids, int32)])
-  )
+  message("P", [cstring(""), cstring(sql), int16(typeOids \length), ...typeOids \map(int32)])
+}
+
+--| A field of a row or a parameter: its length and its bytes, or a length of -1 for `#null`.
+def field: (#some(Array(UInt8)) | #null) -> Array(UInt8) = {
+  | #some(bytes) -> Array[...int32(bytes \length), ...bytes]
+  | #null -> int32(-1)
 }
 
 --| Binds the unnamed statement's parameters to `values`, each its text or `#null`, into the unnamed
   portal, asking for every result column as text.
 export def bind: list(#some(Array(UInt8)) | #null) -> Array(UInt8) = { values ->
-  def value = {
-    | #some(bytes) -> Array[...int32(array.length(bytes)), ...bytes]
-    | #null -> int32(-1)
-  }
-
   message(
     "B"
-    joined(
-      [
-        cstring("")
-        cstring("")
-        int16(0)
-        int16(list.length(values))
-        ...list.map(values, value)
-        int16(0)
-      ]
-    )
+    [cstring(""), cstring(""), int16(0), int16(values \length), ...values \map(field), int16(0)]
   )
 }
 
 --| Asks for the columns of the unnamed portal's rows.
-export def describePortal: Array(UInt8) = message("D", Array[...string.toUtf8("P"), octet(0)])
+export def describePortal: Array(UInt8) = message("D", [string.toUtf8("P"), cstring("")])
 
 --| Runs the unnamed portal to its end.
-export def execute: Array(UInt8) = message("E", joined([cstring(""), int32(0)]))
+export def execute: Array(UInt8) = message("E", [cstring(""), int32(0)])
 
 --| Ends the messages of an extended query: the server answers them, and then says it is ready.
-export def sync: Array(UInt8) = message("S", Array[])
+export def sync: Array(UInt8) = message("S", [])
 
 --| Ends the session.
-export def terminate: Array(UInt8) = message("X", Array[])
+export def terminate: Array(UInt8) = message("X", [])
 
 -- Reading
 
 --| The byte at `i` of `bytes`, or 0 past its end.
 def octetAt: Array(UInt8), int -> int = { bytes, i ->
-  match array.at(bytes, i)
-    | #some(b) -> UInt8.toInt(b)
-    | #notFound -> 0
+  UInt8.toInt(bytes \at(i) ?? 0)
+}
+
+--| The `size` bytes at `at` of `bytes`, high byte first, as a signed number.
+def signedAt: Array(UInt8), int, int -> int = { bytes, at, size ->
+  def n = [0..<size] \fold(0) { n, i -> n \int.shiftLeft(8) \int.bitOr(octetAt(bytes, at + i)) }
+  def half = 1 \int.shiftLeft(size * 8 - 1)
+  if n >= half then n - half * 2 else n
 }
 
 --| The two bytes at `at` of `bytes`, high byte first, as a signed number.
 def int16At: Array(UInt8), int -> int = { bytes, at ->
-  def n = int.bitOr(int.shiftLeft(octetAt(bytes, at), 8), octetAt(bytes, at + 1))
-  if n >= 32768 then n - 65536 else n
+  signedAt(bytes, at, 2)
 }
 
 --| The four bytes at `at` of `bytes`, high byte first, as a signed number.
 def int32At: Array(UInt8), int -> int = { bytes, at ->
-  def n = int.bitOr(
-    int.bitOr(int.shiftLeft(octetAt(bytes, at), 24), int.shiftLeft(octetAt(bytes, at + 1), 16))
-    int.bitOr(int.shiftLeft(octetAt(bytes, at + 2), 8), octetAt(bytes, at + 3))
-  )
-
-  if n >= 2147483648 then n - 4294967296 else n
+  signedAt(bytes, at, 4)
 }
 
 --| The `length` bytes at `at` of `bytes`.
 def bytesAt: Array(UInt8), int, int -> Array(UInt8) = { bytes, at, length ->
-  Slice.toArray(array.slice(bytes, at..<at + length))
-}
-
---| Where the zero byte at or after `at` in `bytes` is, before `end`, or `#notFound`.
-def zeroFrom: Array(UInt8), int, int -> #some(int) | #notFound = { bytes, at, end ->
-  if at >= end
-    then #notFound
-    else if octetAt(bytes, at) == 0 then #some(at) else zeroFrom(bytes, at + 1, end)
+  bytes \array.slice(at..<at + length) \Slice.toArray
 }
 
 --| The byte at `i` of `bytes` as a character, such as `"E"` for 69, or its code written out for a
   byte that isn't ASCII.
 def letterAt: Array(UInt8), int -> string = { bytes, i ->
   def code = octetAt(bytes, i)
-
-  match string.fromUtf8(bytesAt(bytes, i, 1))
-    | #some(text) -> (if code > 0 and code < 128 then text else "{code}")
-    | #invalidUtf8 -> "{code}"
+  if code > 0 and code < 128 then string.fromUtf8(bytesAt(bytes, i, 1)) ?? "{code}" else "{code}"
 }
 
 --| A body being read: its bytes, where reading is up to, and where it ends.
 type Body = (bytes: Array(UInt8), at: int, end: int)
 
+--| The byte `body` is up to, or 0 at its end.
+def Body.next: Body -> int = { body ->
+  if body.at >= body.end then 0 else octetAt(body.bytes, body.at)
+}
+
+--| `body`, `n` bytes further on.
+def Body.skip: Body, int -> Body = { body, n ->
+  body with (at = body.at + n)
+}
+
+--| The rest of `body`'s bytes.
+def Body.rest: Body -> Array(UInt8) = { body ->
+  bytesAt(body.bytes, body.at, body.end - body.at)
+}
+
+--| The two bytes `body` is up to, as a signed number.
+def Body.int16: Body -> int = { body ->
+  int16At(body.bytes, body.at)
+}
+
+--| The four bytes `body` is up to, as a signed number.
+def Body.int32: Body -> int = { body ->
+  int32At(body.bytes, body.at)
+}
+
 --| The string at the front of `body`, ended with a zero byte, and the body after it.
 def cstringOf: Body -> #some(string, Body) | #malformed(string) = { body ->
-  match zeroFrom(body.bytes, body.at, body.end)
+  match [body.at..<body.end] \find { i -> octetAt(body.bytes, i) == 0 }
     | #notFound -> #malformed("a string in a message has no end")
     | #some(zero) ->
-      match string.fromUtf8(bytesAt(body.bytes, body.at, zero - body.at))
-        | #some(text) -> #some(text, body with (at = zero + 1))
-        | #invalidUtf8 -> #malformed("a string in a message isn't UTF-8")
+      string.fromUtf8(bytesAt(body.bytes, body.at, zero - body.at)) \mapSome { text ->
+        (text, body with (at = zero + 1))
+      } except #invalidUtf8 -> #malformed("a string in a message isn't UTF-8")
 }
 
 --| The fields of an error or a notice, from `body`, after `done`, last first.
 def fieldsOf
   : Body, list((string, string)) -> #some(list((string, string))) | #malformed(string)
   = { body, done ->
-    def code = octetAt(body.bytes, body.at)
-
-    if body.at >= body.end or code == 0 then #some(list.reverse(done)) else
-      match cstringOf(body with (at = body.at + 1))
-        | #some(value, rest) ->
-          fieldsOf(rest, [(letterAt(body.bytes, body.at), value), ...done])
-        | #malformed(why) -> #malformed(why)
+    if body \Body.next == 0 then #some(done \reverse) else
+      proc {
+        def (value, rest) = try cstringOf(body \Body.skip(1))
+        return try fieldsOf(rest, [(letterAt(body.bytes, body.at), value), ...done])
+      }
   }
 
 --| The strings of `body`, each ended with a zero byte, up to an empty one, after `done`, last first.
 def cstringsOf: Body, list(string) -> #some(list(string)) | #malformed(string) = { body, done ->
-  if body.at >= body.end or octetAt(body.bytes, body.at) == 0 then #some(list.reverse(done)) else
-    match cstringOf(body)
-      | #some(text, rest) -> cstringsOf(rest, [text, ...done])
-      | #malformed(why) -> #malformed(why)
+  if body \Body.next == 0 then #some(done \reverse) else
+    proc {
+      def (text, rest) = try cstringOf(body)
+      return try cstringsOf(rest, [text, ...done])
+    }
 }
 
---| `count` columns of a row description, from `body`, after `done`, last first.
+--| `count` columns of a row description, from `body`, after `done`, last first. Each is its name,
+  its table's OID and its column number there, its type's OID, size and modifier, and its format.
 def columnsOf
   : Body, int, list(Column) -> #some(list(Column)) | #malformed(string)
   = { body, count, done ->
-    if count == 0 then #some(list.reverse(done)) else
-      match cstringOf(body)
-        | #some(name, rest) ->
-          def typeOid = int32At(rest.bytes, rest.at + 6)
-
-          columnsOf(
-            rest with (at = rest.at + 18)
-            count - 1
-            [Column(name = name, typeOid = typeOid), ...done]
-          )
-        | #malformed(why) -> #malformed(why)
+    if count == 0 then #some(done \reverse) else
+      proc {
+        def (name, rest) = try cstringOf(body)
+        def column = Column(name = name, typeOid = rest \Body.skip(6) \Body.int32)
+        return try columnsOf(rest \Body.skip(18), count - 1, [column, ...done])
+      }
   }
 
 --| `count` fields of a data row, from `body`, after `done`, last first.
@@ -282,75 +281,57 @@ def valuesOf
     list(#some(Array(UInt8)) | #null)
     -> #some(list(#some(Array(UInt8)) | #null)) | #malformed(string)
   = { body, count, done ->
-    if count == 0 then #some(list.reverse(done)) else
-      def length = int32At(body.bytes, body.at)
+    def length = body \Body.int32
+    def after = body \Body.skip(4)
 
-      if length < 0
-        then valuesOf(body with (at = body.at + 4), count - 1, [#null, ...done])
-        else if body.at + 4 + length > body.end
-          then #malformed("a field of a row is longer than the row")
-          else valuesOf(
-            body with (at = body.at + 4 + length)
-            count - 1
-            [#some(bytesAt(body.bytes, body.at + 4, length)), ...done]
-          )
+    if
+      | count == 0 -> #some(done \reverse)
+      | length < 0 -> valuesOf(after, count - 1, [#null, ...done])
+      | after.at + length > body.end -> #malformed("a field of a row is longer than the row")
+      | else ->
+        valuesOf(
+          after \Body.skip(length)
+          count - 1
+          [#some(bytesAt(body.bytes, after.at, length)), ...done]
+        )
   }
 
 --| The authentication request `body` holds.
 def authenticationOf: Body -> #some(Message) | #malformed(string) = { body ->
-  def rest = bytesAt(body.bytes, body.at + 4, body.end - body.at - 4)
-  def code = int32At(body.bytes, body.at)
+  def data = body \Body.skip(4) \Body.rest
 
-  if code == 0
-    then #some(#authentication(#ok))
-    else if code == 3
-      then #some(#authentication(#cleartext))
-      else if code == 5
-        then #some(#authentication(#md5(rest)))
-        else if code == 11
-          then #some(#authentication(#saslContinue(rest)))
-          else if code == 12
-            then #some(#authentication(#saslFinal(rest)))
-            else if code == 10 then
-              match cstringsOf(body with (at = body.at + 4), [])
-                | #some(mechanisms) -> #some(#authentication(#sasl(mechanisms)))
-                | #malformed(why) -> #malformed(why)
-            else #some(#authentication(#other(code)))
+  match body \Body.int32
+    | 0 -> #some(#authentication(#ok))
+    | 3 -> #some(#authentication(#cleartext))
+    | 5 -> #some(#authentication(#md5(data)))
+    | 10 -> cstringsOf(body \Body.skip(4), []) \mapSome { mechanisms ->
+      #authentication(#sasl(mechanisms))
+    }
+    | 11 -> #some(#authentication(#saslContinue(data)))
+    | 12 -> #some(#authentication(#saslFinal(data)))
+    | code -> #some(#authentication(#other(code)))
 }
 
 --| The message of type `kind` whose body is `body`.
 def messageOf: string, Body -> #some(Message) | #malformed(string) = { kind, body ->
   match kind
     | "R" -> authenticationOf(body)
-    | "S" ->
-      match cstringOf(body)
-        | #some(name, rest) ->
-          match cstringOf(rest)
-            | #some(value, _) -> #some(#parameterStatus(name, value))
-            | #malformed(why) -> #malformed(why)
-        | #malformed(why) -> #malformed(why)
-    | "K" -> #some(#backendKeyData(int32At(body.bytes, body.at), int32At(body.bytes, body.at + 4)))
+    | "S" -> proc {
+      def (name, rest) = try cstringOf(body)
+      def (value, _) = try cstringOf(rest)
+      return #parameterStatus(name, value)
+    }
+    | "K" -> #some(#backendKeyData(body \Body.int32, body \Body.skip(4) \Body.int32))
     | "Z" -> #some(#readyForQuery(letterAt(body.bytes, body.at)))
-    | "E" ->
-      match fieldsOf(body, [])
-        | #some(fields) -> #some(#error(fields))
-        | #malformed(why) -> #malformed(why)
-    | "N" ->
-      match fieldsOf(body, [])
-        | #some(fields) -> #some(#notice(fields))
-        | #malformed(why) -> #malformed(why)
-    | "T" ->
-      match columnsOf(body with (at = body.at + 2), int16At(body.bytes, body.at), [])
-        | #some(columns) -> #some(#rowDescription(columns))
-        | #malformed(why) -> #malformed(why)
-    | "D" ->
-      match valuesOf(body with (at = body.at + 2), int16At(body.bytes, body.at), [])
-        | #some(values) -> #some(#dataRow(values))
-        | #malformed(why) -> #malformed(why)
-    | "C" ->
-      match cstringOf(body)
-        | #some(tag, _) -> #some(#commandComplete(tag))
-        | #malformed(why) -> #malformed(why)
+    | "E" -> fieldsOf(body, []) \mapSome { fields -> #error(fields) }
+    | "N" -> fieldsOf(body, []) \mapSome { fields -> #notice(fields) }
+    | "T" -> columnsOf(body \Body.skip(2), body \Body.int16, []) \mapSome { columns ->
+      #rowDescription(columns)
+    }
+    | "D" -> valuesOf(body \Body.skip(2), body \Body.int16, []) \mapSome { values ->
+      #dataRow(values)
+    }
+    | "C" -> cstringOf(body) \mapSome { (tag, _) -> #commandComplete(tag) }
     | "I" -> #some(#emptyQuery)
     | "1" -> #some(#parseComplete)
     | "2" -> #some(#bindComplete)
@@ -358,40 +339,30 @@ def messageOf: string, Body -> #some(Message) | #malformed(string) = { kind, bod
     | "n" -> #some(#noData)
     | "s" -> #some(#portalSuspended)
     | "t" ->
-      def count = int16At(body.bytes, body.at)
-
-      #some(
-        #parameterDescription(
-          list.map([0..<count], { i -> int32At(body.bytes, body.at + 2 + i * 4) })
-        )
-      )
-    | "A" ->
-      def pid = int32At(body.bytes, body.at)
-
-      match cstringOf(body with (at = body.at + 4))
-        | #some(channel, rest) ->
-          match cstringOf(rest)
-            | #some(payload, _) -> #some(#notification(pid, channel, payload))
-            | #malformed(why) -> #malformed(why)
-        | #malformed(why) -> #malformed(why)
-    | other -> #some(#other(other, bytesAt(body.bytes, body.at, body.end - body.at)))
+      def types = [0..<body \Body.int16] \map { i -> body \Body.skip(2 + i * 4) \Body.int32 }
+      #some(#parameterDescription(types))
+    | "A" -> proc {
+      def (channel, rest) = try cstringOf(body \Body.skip(4))
+      def (payload, _) = try cstringOf(rest)
+      return #notification(body \Body.int32, channel, payload)
+    }
+    | other -> #some(#other(other, body \Body.rest))
 }
 
---| The message at `at` in `bytes`, and where the next one starts; or `#incomplete` when they hold
-  only part of one, so that the caller reads more and tries again.
+--| The message at `start` in `bytes`, and where the next one starts; or `#incomplete` when they
+  hold only part of one, so that the caller reads more and tries again.
 export def parse: Array(UInt8), int -> Parsed = { bytes, start ->
-  if array.length(bytes) < start + 5 then #incomplete else
-    def length = int32At(bytes, start + 1)
+  def length = int32At(bytes, start + 1)
+  def end = start + 1 + length
 
-    if length < 4
-      then #malformed("a message's length is {length}")
-      else if array.length(bytes) < start + 1 + length then #incomplete else
-        def kind = letterAt(bytes, start)
-        def body = Body(bytes = bytes, at = start + 5, end = start + 1 + length)
-
-        match messageOf(kind, body)
-          | #some(message) -> #message(message, start + 1 + length)
-          | #malformed(why) -> #malformed(why)
+  if
+    | bytes \length < start + 5 -> #incomplete
+    | length < 4 -> #malformed("a message's length is {length}")
+    | bytes \length < end -> #incomplete
+    | else ->
+      match messageOf(letterAt(bytes, start), Body(bytes = bytes, at = start + 5, end = end))
+        | #some(message) -> #message(message, end)
+        | #malformed(why) -> #malformed(why)
 }
 
 -- The server's side
@@ -417,56 +388,24 @@ export type ParsedClient =
   | #incomplete
   | #malformed(string)
 
---| The parameters of a startup message, from `body`.
-def startupOf: Body -> #some(list((string, string))) | #malformed(string) = { body ->
-  match cstringsOf(body, [])
-    | #some(texts) -> #some(pairsOf(texts, []))
-    | #malformed(why) -> #malformed(why)
-}
-
---| `texts`, taken two at a time, after `done`, last first.
-def pairsOf: list(string), list((string, string)) -> list((string, string)) = { texts, done ->
-  match texts
-    | [name, v, ...rest] -> pairsOf(rest, [(name, v), ...done])
-    | _ -> list.reverse(done)
-}
-
 --| The client's message of type `kind` whose body is `body`.
 def clientMessageOf: string, Body -> #some(ClientMessage) | #malformed(string) = { kind, body ->
   match kind
-    | "p" -> #some(#password(bytesAt(body.bytes, body.at, body.end - body.at)))
-    | "Q" ->
-      match cstringOf(body)
-        | #some(sql, _) -> #some(#query(sql))
-        | #malformed(why) -> #malformed(why)
-    | "P" ->
-      match cstringOf(body)
-        | #some(_, rest) ->
-          match cstringOf(rest)
-            | #some(sql, types) ->
-              def count = int16At(types.bytes, types.at)
-
-              #some(
-                #parse(
-                  sql
-                  list.map([0..<count], { i -> int32At(types.bytes, types.at + 2 + i * 4) })
-                )
-              )
-            | #malformed(why) -> #malformed(why)
-        | #malformed(why) -> #malformed(why)
-    | "B" ->
-      match cstringOf(body)
-        | #some(_, afterPortal) ->
-          match cstringOf(afterPortal)
-            | #some(_, formats) ->
-              def afterFormats = formats.at + 2 + int16At(formats.bytes, formats.at) * 2
-              def count = int16At(formats.bytes, afterFormats)
-
-              match valuesOf(formats with (at = afterFormats + 2), count, [])
-                | #some(values) -> #some(#bind(values))
-                | #malformed(why) -> #malformed(why)
-            | #malformed(why) -> #malformed(why)
-        | #malformed(why) -> #malformed(why)
+    | "p" -> #some(#password(body \Body.rest))
+    | "Q" -> cstringOf(body) \mapSome { (sql, _) -> #query(sql) }
+    | "P" -> proc {
+      def (_, afterName) = try cstringOf(body)
+      def (sql, types) = try cstringOf(afterName)
+      def typeOids = [0..<types \Body.int16] \map { i -> types \Body.skip(2 + i * 4) \Body.int32 }
+      return #parse(sql, typeOids)
+    }
+    | "B" -> proc {
+      def (_, afterPortal) = try cstringOf(body)
+      def (_, formats) = try cstringOf(afterPortal)
+      def parameters = formats \Body.skip(2 + formats \Body.int16 * 2)
+      def values = try valuesOf(parameters \Body.skip(2), parameters \Body.int16, [])
+      return #bind(values)
+    }
     | "D" -> #some(#describe)
     | "E" -> #some(#execute)
     | "S" -> #some(#sync)
@@ -478,55 +417,55 @@ def clientMessageOf: string, Body -> #some(ClientMessage) | #malformed(string) =
   The first message a client sends, `first`, is its startup message, which has no type byte.
 export def parseClient: Array(UInt8), int, bool -> ParsedClient = { bytes, start, first ->
   def header = if first then 4 else 5
+  def length = int32At(bytes, start + header - 4)
+  def end = start + header - 4 + length
 
-  if array.length(bytes) < start + header then #incomplete else
-    def length = int32At(bytes, start + header - 4)
-    def end = start + header - 4 + length
+  def parsed =
+    if
+      | bytes \length < start + header or bytes \length < end -> #incomplete
+      | length < 4 -> #malformed("a message's length is {length}")
+      | first ->
+        cstringsOf(Body(bytes = bytes, at = start + 8, end = end), [])
+          \mapSome { texts -> #startup(
+              texts \chunks(2) \filterMap { pair -> match pair
+                  | [name, v] -> #some(name, v)
+                  | _ -> #skip
+              }
+            )
+          }
+      | else -> clientMessageOf(
+        letterAt(bytes, start)
+        Body(bytes = bytes, at = start + 5, end = end)
+      )
 
-    if length < 4
-      then #malformed("a message's length is {length}")
-      else if array.length(bytes) < end
-        then #incomplete
-        else if first then
-          def body = Body(bytes = bytes, at = start + 8, end = end)
-
-          match startupOf(body)
-            | #some(parameters) -> #message(#startup(parameters), end)
-            | #malformed(why) -> #malformed(why)
-        else
-          def kind = letterAt(bytes, start)
-          def body = Body(bytes = bytes, at = start + 5, end = end)
-
-          match clientMessageOf(kind, body)
-            | #some(message) -> #message(message, end)
-            | #malformed(why) -> #malformed(why)
+  match parsed
+    | #some(message) -> #message(message, end)
+    | #incomplete -> #incomplete
+    | #malformed(why) -> #malformed(why)
 }
 
 --| The fields of an error or a notice, each its code and value.
 def fieldsBytes: list((string, string)) -> Array(UInt8) = { fields ->
-  joined(
-    [
-      ...list.map(fields, { (code, v) -> Array[...string.toUtf8(code), ...cstring(v)] })
-      Array[octet(0)]
-    ]
-  )
+  joined([...fields \map { (code, v) -> Array[...string.toUtf8(code), ...cstring(v)] }, Array[0]])
 }
 
 --| The bytes of `message`, as a server writes it.
 export def encode: Message -> Array(UInt8) = {
-  | #authentication(#ok) -> message("R", int32(0))
-  | #authentication(#cleartext) -> message("R", int32(3))
-  | #authentication(#md5(salt)) -> message("R", Array[...int32(5), ...salt])
-  | #authentication(#sasl(mechanisms)) ->
-    message("R", joined([int32(10), ...list.map(mechanisms, cstring), Array[octet(0)]]))
-  | #authentication(#saslContinue(data)) -> message("R", Array[...int32(11), ...data])
-  | #authentication(#saslFinal(data)) -> message("R", Array[...int32(12), ...data])
-  | #authentication(#other(code)) -> message("R", int32(code))
-  | #parameterStatus(name, v) -> message("S", Array[...cstring(name), ...cstring(v)])
-  | #backendKeyData(pid, key) -> message("K", Array[...int32(pid), ...int32(key)])
-  | #readyForQuery(status) -> message("Z", string.toUtf8(status))
-  | #error(fields) -> message("E", fieldsBytes(fields))
-  | #notice(fields) -> message("N", fieldsBytes(fields))
+  | #authentication(#ok) -> message("R", [int32(0)])
+  | #authentication(#cleartext) -> message("R", [int32(3)])
+  | #authentication(#md5(salt)) -> message("R", [int32(5), salt])
+  | #authentication(#sasl(mechanisms)) -> message(
+    "R"
+    [int32(10), ...mechanisms \map(cstring), Array[0]]
+  )
+  | #authentication(#saslContinue(data)) -> message("R", [int32(11), data])
+  | #authentication(#saslFinal(data)) -> message("R", [int32(12), data])
+  | #authentication(#other(code)) -> message("R", [int32(code)])
+  | #parameterStatus(name, v) -> message("S", [cstring(name), cstring(v)])
+  | #backendKeyData(pid, key) -> message("K", [int32(pid), int32(key)])
+  | #readyForQuery(status) -> message("Z", [string.toUtf8(status)])
+  | #error(fields) -> message("E", [fieldsBytes(fields)])
+  | #notice(fields) -> message("N", [fieldsBytes(fields)])
   | #rowDescription(columns) ->
     def column = { c ->
       joined(
@@ -534,26 +473,19 @@ export def encode: Message -> Array(UInt8) = {
       )
     }
 
-    message("T", joined([int16(list.length(columns)), ...list.map(columns, column)]))
-  | #dataRow(values) ->
-    def field = {
-      | #some(bytes) -> Array[...int32(array.length(bytes)), ...bytes]
-      | #null -> int32(-1)
-    }
-
-    message("D", joined([int16(list.length(values)), ...list.map(values, field)]))
-  | #commandComplete(tag) -> message("C", cstring(tag))
-  | #emptyQuery -> message("I", Array[])
-  | #parseComplete -> message("1", Array[])
-  | #bindComplete -> message("2", Array[])
-  | #closeComplete -> message("3", Array[])
-  | #noData -> message("n", Array[])
-  | #parameterDescription(types) -> message(
-    "t"
-    joined([int16(list.length(types)), ...list.map(types, int32)])
+    message("T", [int16(columns \length), ...columns \map(column)])
+  | #dataRow(values) -> message("D", [int16(values \length), ...values \map(field)])
+  | #commandComplete(tag) -> message("C", [cstring(tag)])
+  | #emptyQuery -> message("I", [])
+  | #parseComplete -> message("1", [])
+  | #bindComplete -> message("2", [])
+  | #closeComplete -> message("3", [])
+  | #noData -> message("n", [])
+  | #parameterDescription(types) -> message("t", [int16(types \length), ...types \map(int32)])
+  | #portalSuspended -> message("s", [])
+  | #notification(pid, channel, payload) -> message(
+    "A"
+    [int32(pid), cstring(channel), cstring(payload)]
   )
-  | #portalSuspended -> message("s", Array[])
-  | #notification(pid, channel, payload) ->
-    message("A", joined([int32(pid), cstring(channel), cstring(payload)]))
-  | #other(kind, body) -> message(kind, body)
+  | #other(kind, body) -> message(kind, [body])
 }

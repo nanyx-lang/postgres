@@ -10,16 +10,14 @@ def messages: list(Message) = [
   #readyForQuery("I")
 ]
 
-def bytes: Array(UInt8) = array.fromList(
-  list.flatMap(messages, { m -> array.toList(wire.encode(m)) })
-)
+def bytes: Array(UInt8) = messages \flatMap { m -> wire.encode(m) \array.toList } \array.fromList
 
 --| The messages read from `bytes`, from `at`, after `done`, last first, and how reading ended.
 def readAll: Array(UInt8), int, list(Message) -> (list(Message), string) = { bytes, at, done ->
   match wire.parse(bytes, at)
     | #message(message, after) -> readAll(bytes, after, [message, ...done])
-    | #incomplete -> (list.reverse(done), "incomplete at {at} of {array.length(bytes)}")
-    | #malformed(why) -> (list.reverse(done), "malformed: {why}")
+    | #incomplete -> (done \reverse, "incomplete at {at} of {bytes \length}")
+    | #malformed(why) -> (done \reverse, "malformed: {why}")
 }
 
 def (all, ending) = readAll(bytes, 0, [])
@@ -27,12 +25,9 @@ println(all == messages)
 println(ending)
 
 -- Cut anywhere, the bytes before the cut give the whole messages before it, and no more.
-def counts = list.map(
-  [0..array.length(bytes)]
-  { cut -> list.length(readAll(array.take(bytes, cut), 0, []).0) }
-)
+def counts = [0..bytes \length] \map { cut -> readAll(bytes \take(cut), 0, []).0 \length }
 
-println(list.distinct(counts))
+println(counts \distinct)
 
 -- An error with its fields, and a length that can't be.
 println(wire.parse(wire.encode(#error([("S", "ERROR"), ("C", "42601"), ("M", "syntax error")])), 0))
@@ -54,7 +49,7 @@ def readClient
   = { bytes, at, done ->
     match wire.parseClient(bytes, at, false)
       | #message(message, after) -> readClient(bytes, after, [message, ...done])
-      | _ -> list.reverse(done)
+      | _ -> done \reverse
   }
 
 println(readClient(extended, 0, []))

@@ -1,0 +1,60 @@
+::install nanyx.postgres ./nanyx.postgres
+
+import nanyx.postgres/wire as wire & (Message)
+
+-- What a server sends for `SELECT 1 AS n, NULL AS x`, then that it is ready.
+def messages: list(Message) = [
+  #rowDescription([wire.Column(name = "n", typeOid = 23), wire.Column(name = "x", typeOid = 25)])
+  #dataRow([#some(string.toUtf8("1")), #null])
+  #commandComplete("SELECT 1")
+  #readyForQuery("I")
+]
+
+def bytes: Array(UInt8) = array.fromList(
+  list.flatMap(messages, { m -> array.toList(wire.encode(m)) })
+)
+
+--| The messages read from `bytes`, from `at`, after `done`, last first, and how reading ended.
+def readAll: Array(UInt8), int, list(Message) -> (list(Message), string) = { bytes, at, done ->
+  match wire.parse(bytes, at)
+    | #message(message, after) -> readAll(bytes, after, [message, ...done])
+    | #incomplete -> (list.reverse(done), "incomplete at {at} of {array.length(bytes)}")
+    | #malformed(why) -> (list.reverse(done), "malformed: {why}")
+}
+
+def (all, ending) = readAll(bytes, 0, [])
+println(all == messages)
+println(ending)
+
+-- Cut anywhere, the bytes before the cut give the whole messages before it, and no more.
+def counts = list.map(
+  [0..array.length(bytes)]
+  { cut -> list.length(readAll(array.take(bytes, cut), 0, []).0) }
+)
+
+println(list.distinct(counts))
+
+-- An error with its fields, and a length that can't be.
+println(wire.parse(wire.encode(#error([("S", "ERROR"), ("C", "42601"), ("M", "syntax error")])), 0))
+println(wire.parse(Array[90, 0, 0, 0, 2, 73], 0))
+
+-- The client's side: a startup message, then an extended query, read as a fake server reads them.
+println(wire.parseClient(wire.startup("ada", "app"), 0, true))
+
+def extended: Array(UInt8) = Array[
+  ...wire.parseStatement("SELECT $1", [20])
+  ...wire.bind([#some(string.toUtf8("7")), #null])
+  ...wire.describePortal
+  ...wire.execute
+  ...wire.sync
+]
+
+def readClient
+  : Array(UInt8), int, list(wire.ClientMessage) -> list(wire.ClientMessage)
+  = { bytes, at, done ->
+    match wire.parseClient(bytes, at, false)
+      | #message(message, after) -> readClient(bytes, after, [message, ...done])
+      | _ -> list.reverse(done)
+  }
+
+println(readClient(extended, 0, []))

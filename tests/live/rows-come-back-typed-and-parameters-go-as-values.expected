@@ -1,0 +1,16 @@
+SELECT 1
+[(one, #int(1)), (greeting, #text(héllo)), (nothing, #null), (f, #float(1.5)), (n, #numeric(12.30)), (b, #bool(true)), (bytes, #bytes([0, 255])), (j, #json([1, 2])), (at, #other(1114, 2026-12-21 16:52:24))]
+SELECT 1
+[(t, #text(Robert'); DROP TABLE students;--)), (i, #int(-9007199254740993)), (f, #float(0.25)), (b, #bool(false)), (bytes, #bytes([0, 1, 254, 255])), (n, #numeric(123456789.000000001)), (j, #json([true, null])), (u, #other(2950, a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11)), (missing, #null)]
+#some(3)
+SELECT 2
+[(name, #text(Grace)), (age, #int(85))]
+[(name, #text(Linus)), (age, #null)]
+#some(2)
+SELECT 1
+[(name, #text(Ada)), (age, #int(37))]
+#some(1)
+#some(0)
+20000
+#some([(n, #int(20000)), (pad, #text(xxxxxxxxxxxxxxxxxxxx))])
+300000

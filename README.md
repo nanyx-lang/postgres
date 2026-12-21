@@ -1,1 +1,156 @@
-# postgres
+# nanyx.postgres
+
+A [PostgreSQL](https://www.postgresql.org) client for [Nanyx](https://github.com/nanyx-lang/nanyx), written in Nanyx over
+the `Tcp` context a host provides: it runs under any host that provides `Tcp`, such as the console host and the HTTP
+host under `nanyx run`. It speaks PostgreSQL's wire protocol, version 3.0, and signs in with SCRAM-SHA-256,
+PostgreSQL's default, whose SHA-256, HMAC and PBKDF2 are written in Nanyx too. It is tested with PostgreSQL 17.
+
+## Install
+
+In a package:
+
+```bash
+nanyx install nanyx.postgres
+```
+
+A script names it in an `::install` line instead:
+
+```nanyx
+::install nanyx.postgres 0.1.0
+```
+
+## Use
+
+A request handler under the HTTP host that counts the people over an age:
+
+```nanyx
+::install nanyx.postgres 0.1.0
+::host nanyx.http.host
+
+module main
+
+import nanyx.postgres/postgres as postgres
+
+def settings = (
+  host = "localhost"
+  port = 5432
+  user = "postgres"
+  password = "postgres"
+  database = "postgres"
+)
+
+@entry
+def main: [Async, Random, Tcp] Request -> Response = { _ ->
+  match postgres.connect(settings)
+    | #some(client) ->
+      def answer = postgres.query(
+        client
+        "SELECT count(*) AS n FROM people WHERE age > $1"
+        [#int(40)]
+      )
+
+      postgres.close(client)
+
+      match answer
+        | #some(result) -> Response.text(200, "{result.rows}")
+        | #serverError(e) -> Response.text(500, "{e.code}: {e.message}")
+        | _ -> Response.text(503, "PostgreSQL isn't answering")
+    | _ -> Response.text(503, "PostgreSQL isn't running")
+}
+```
+
+`postgres.connect(settings)` opens a connection and signs in. It needs `Random` for SCRAM's nonce, and the console and
+HTTP hosts give it one.
+
+- `query(client, sql, parameters)` runs one statement, with its `$1`, `$2` and so on given as `Value`s, and gives a
+  `Result`: its `columns`, its `rows` and its `command` tag. A parameter is sent apart from the statement, so it needs no
+  quoting and can't change what the statement does.
+- `execute(client, sql, parameters)` runs one and gives how many rows it inserted, changed or deleted.
+- `script(client, sql)` runs several statements separated by `;`, with no parameters, such as a schema, in one
+  transaction, and gives each one's result.
+- `get(row, "name")` gives a column of a row, and `parameter(client, "server_version")` what the server said about
+  itself.
+- `close(client)` ends the session.
+
+A `Value` is `#null`, `#bool`, `#int`, `#float`, `#numeric` (its text), `#text`, `#bytes`, `#json` (its text) or
+`#other(typeOid, text)`: a value of any other type, such as a `timestamptz` or a `uuid`, comes as the text PostgreSQL
+writes it in, and goes as such a text with its type's OID, or as a `#text`, whose type PostgreSQL works out from the
+statement.
+
+Each function gives its answer, or why there is none as a `PostgresError`: `#connectionFailed` when the connection
+couldn't be made or failed, `#serverError(e)` when PostgreSQL sent an error back, with its `severity`, SQLSTATE `code`
+(such as `23505` for a repeated unique key), `message`, `detail` and `hint`, `#unsupportedAuthentication` when the
+server asks to check the password in a way the client doesn't support, `#malformed` when what came back isn't the
+protocol, `#closed` when the server closed the connection, and `#cancelled` in a cancelled task. None of them crashes
+the program, and a connection goes on after a statement's error.
+
+### What isn't supported yet
+
+- **TLS.** The connection isn't encrypted, as no host gives `Tcp` TLS yet. Use it on a network you trust, such as
+  `localhost`, a container network or a private one, with the server's `sslmode` not requiring TLS.
+- **MD5 passwords.** A server that checks passwords with `md5`, which PostgreSQL has deprecated, is
+  `#unsupportedAuthentication("md5")`. SCRAM-SHA-256, a password sent as it is, and `trust` work.
+- **Passwords that need SASLprep.** A password is used as its UTF-8 bytes, which is what SCRAM asks for an ASCII one.
+- **A connection that outlives a request.** Under the HTTP host each request connects and signs in again, which takes
+  tens of milliseconds, most of it SCRAM's 4,096 rounds of PBKDF2.
+- `COPY`, `LISTEN`/`NOTIFY`, cancelling a running statement, and values in PostgreSQL's binary format.
+
+## Testing without PostgreSQL
+
+`nanyx.postgres/fake` is a PostgreSQL in memory: `fake.serve(password, answer, body)` runs `body` under a `Tcp` whose
+every connection it answers. It signs in a user with SCRAM-SHA-256 when the password is right, and answers each
+statement with what `answer` gives for its text and parameters: rows, a command tag or an error. It knows no SQL, so
+code that uses the client is tested with no PostgreSQL running and no network:
+
+```nanyx
+::install nanyx.postgres 0.1.0
+
+import (
+  nanyx.postgres/fake as fake & (Answer)
+  nanyx.postgres/postgres as postgres & (Value)
+)
+
+def answer: string, list(Value) -> Answer = { sql, parameters ->
+  match sql
+    | "SELECT name FROM people WHERE id = $1" -> #rows(["name"], [[#text("Ada")]])
+    | _ -> #error("42601", "syntax error")
+}
+
+def remember: [Async, Console, Random, Tcp] () -> () = { _ ->
+  def settings = (
+    host = "localhost"
+    port = 5432
+    user = "ada"
+    password = "secret"
+    database = "app"
+  )
+
+  match postgres.connect(settings)
+    | #some(client) ->
+      match postgres.query(client, "SELECT name FROM people WHERE id = $1", [#int(1)])
+        | #some(result) -> println(result.rows)
+        | e -> println(e)
+    | e -> println(e)
+}
+
+fake.serve("secret", answer, remember)
+
+-- [[(name, #text(Ada))]]
+```
+
+## Tests
+
+`tests/run.sh` runs each script in `tests` with `nanyx run` and compares what it prints with its `.expected` file. The
+scripts there need no server: they check SHA-256, HMAC, PBKDF2 and SCRAM against their standards' test vectors, the
+wire protocol and values, and the client against the fake. `tests/run.sh tests/live` runs those in `tests/live`
+against a real PostgreSQL, as CI does:
+
+```bash
+docker run --rm -d -p 5432:5432 --name nyx-postgres -e POSTGRES_PASSWORD=postgres \
+  -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 postgres:17
+tests/run.sh tests/live
+docker stop nyx-postgres
+```
+
+Without `POSTGRES_INITDB_ARGS`, the image trusts a connection from `localhost` with no password, so SCRAM isn't
+tried.

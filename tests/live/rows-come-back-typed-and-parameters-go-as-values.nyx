@@ -1,0 +1,101 @@
+::install nanyx.postgres ./nanyx.postgres
+
+import nanyx.postgres/postgres as postgres & (Client, Result)
+
+def settings = (
+  host = "localhost"
+  port = 5432
+  user = "postgres"
+  password = "postgres"
+  database = "postgres"
+)
+
+def show: [Console] (#some(Result) | postgres.PostgresError) -> () = {
+  | #some(result) ->
+    println(result.command)
+    for result.rows | row -> println(row)
+  | e -> println(e)
+}
+
+def run: [Async, Console, Random, Tcp] Client -> () = { client ->
+  -- A value of each kind, and one of a type with no case of its own.
+  show(
+    postgres.query(
+      client
+      "SELECT 1 AS one, 'héllo'::text AS greeting, NULL::int AS nothing, 1.5::float8 AS f, 12.30::numeric AS n, true AS b, '\\x00ff'::bytea AS bytes, '[1, 2]'::jsonb AS j, '2026-12-21 16:52:24+00'::timestamptz AT TIME ZONE 'UTC' AS at"
+      []
+    )
+  )
+
+  -- Parameters of each kind come back as they went, whatever their text holds.
+  show(
+    postgres.query(
+      client
+      "SELECT $1::text AS t, $2::int8 AS i, $3::float8 AS f, $4::bool AS b, $5::bytea AS bytes, $6::numeric AS n, $7::jsonb AS j, $8::uuid AS u, $9::text AS missing"
+      [
+        #text("Robert'); DROP TABLE students;--")
+        #int(-9007199254740993)
+        #float(0.25)
+        #bool(false)
+        #bytes(Array[0, 1, 254, 255])
+        #numeric("123456789.000000001")
+        #json("[true, null]")
+        #other(2950, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
+        #null
+      ]
+    )
+  )
+
+  -- A table: rows inserted with parameters, read, changed and counted.
+  ignore(
+    postgres.script(
+      client
+      "DROP TABLE IF EXISTS nyx_people; CREATE TABLE nyx_people (id serial PRIMARY KEY, name text NOT NULL UNIQUE, age int)"
+    )
+  )
+
+  println(
+    postgres.execute(
+      client
+      "INSERT INTO nyx_people (name, age) VALUES ($1, $2), ($3, $4), ($5, NULL)"
+      [#text("Ada"), #int(36), #text("Grace"), #int(85), #text("Linus")]
+    )
+  )
+
+  show(
+    postgres.query(
+      client
+      "SELECT name, age FROM nyx_people WHERE age > $1 OR age IS NULL ORDER BY name"
+      [#int(40)]
+    )
+  )
+
+  println(postgres.execute(client, "UPDATE nyx_people SET age = age + 1 WHERE age IS NOT NULL", []))
+  show(postgres.query(client, "SELECT name, age FROM nyx_people WHERE name = $1", [#text("Ada")]))
+  println(postgres.execute(client, "DELETE FROM nyx_people WHERE age IS NULL", []))
+  println(postgres.execute(client, "DROP TABLE nyx_people", []))
+
+  -- Many rows, more than one read's worth, and one large value.
+  match postgres.query(
+    client
+    "SELECT g AS n, repeat('x', 20) AS pad FROM generate_series(1, 20000) AS g"
+    []
+  )
+    | #some(result) ->
+      println(list.length(result.rows))
+      println(list.last(result.rows))
+    | e -> println(e)
+
+  match postgres.query(client, "SELECT repeat($1, 100000) AS big", [#text("abc")])
+    | #some(result) ->
+      match result.rows
+        | [[(_, #text(big))]] -> println(string.length(big))
+        | other -> println(other)
+    | e -> println(e)
+}
+
+match postgres.connect(settings)
+  | #some(client) ->
+    run(client)
+    postgres.close(client)
+  | e -> println(e)

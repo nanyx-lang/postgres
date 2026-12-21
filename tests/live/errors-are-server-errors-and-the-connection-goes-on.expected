@@ -1,0 +1,13 @@
+ERROR 42703: column "nonsense" does not exist
+ERROR 22012: division by zero
+#some(1)
+23505
+#some(Key (k)=(a) already exists.)
+ERROR 42703: column "nonsense" does not exist
+#some(0)
+#some(1)
+#some(0)
+[[(k, #text(a))]]
+FATAL 28P01: password authentication failed for user "postgres"
+FATAL 3D000: database "nyx_missing" does not exist
+connection failed

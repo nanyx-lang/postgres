@@ -16,7 +16,7 @@ nanyx install nanyx.postgres
 A script names it in an `::install` line instead:
 
 ```nanyx
-::install nanyx.postgres 0.1.0
+::install nanyx.postgres 0.1.1
 ```
 
 ## Use
@@ -24,7 +24,7 @@ A script names it in an `::install` line instead:
 A request handler under the HTTP host that counts the people over an age:
 
 ```nanyx
-::install nanyx.postgres 0.1.0
+::install nanyx.postgres 0.1.1
 ::host nanyx.http.host
 
 module main
@@ -103,7 +103,7 @@ statement with what `answer` gives for its text and parameters: rows, a command 
 code that uses the client is tested with no PostgreSQL running and no network:
 
 ```nanyx
-::install nanyx.postgres 0.1.0
+::install nanyx.postgres 0.1.1
 
 import (
   nanyx.postgres/fake as fake & (Answer)

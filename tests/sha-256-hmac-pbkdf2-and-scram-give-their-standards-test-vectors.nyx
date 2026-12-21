@@ -6,7 +6,7 @@ import (
 )
 
 def hex: Array(UInt8) -> string = { bytes ->
-  array.fold(bytes, "", { written, b -> written ++ "{UInt8.toInt(b):02x}" })
+  bytes \fold("") { written, b -> written ++ "{UInt8.toInt(b):02x}" }
 }
 
 def text: string -> Array(UInt8) = string.toUtf8
@@ -34,7 +34,7 @@ println(hex(hash.pbkdf2(text("password"), text("salt"), 1)))
 println(hex(hash.pbkdf2(text("password"), text("salt"), 4096)))
 
 -- RFC 4648's base64 examples.
-println(list.map(["", "f", "fo", "foo", "foob", "fooba", "foobar"], { s -> scram.base64(text(s)) }))
+println(["", "f", "fo", "foo", "foob", "fooba", "foobar"] \map { s -> scram.base64(text(s)) })
 println(scram.fromBase64("Zm9vYmFy"))
 println(scram.fromBase64("Zm9vYg=="))
 println(scram.fromBase64("Zm9v!"))

@@ -27,75 +27,56 @@ export type Value =
 --| The value of the column of type `typeOid` whose text is `bytes`, or `#malformed` when they
   aren't UTF-8.
 export def decode: int, Array(UInt8) -> #some(Value) | #malformed(string) = { typeOid, bytes ->
-  match string.fromUtf8(bytes)
-    | #invalidUtf8 -> #malformed("a value of type {typeOid} isn't UTF-8")
-    | #some(text) -> #some(fromText(typeOid, text))
+  string.fromUtf8(bytes) \mapSome { text ->
+    fromText(typeOid, text)
+  } except #invalidUtf8 -> #malformed("a value of type {typeOid} isn't UTF-8")
 }
 
---| The value of type `typeOid` whose text is `text`.
+--| The value of type `typeOid` whose text is `text`, or `#other` with its text when the text isn't
+  what the type writes.
 def fromText: int, string -> Value = { typeOid, text ->
-  def other = #other(typeOid, text)
+  def other: Value = #other(typeOid, text)
 
-  if typeOid == 16
-    then #bool(text == "t")
-    else if typeOid == 20 or typeOid == 21 or typeOid == 23 or typeOid == 26 then
-      match int.fromString(text)
-        | #some(n) -> #int(n)
-        | #invalidInt -> other
-    else if typeOid == 700 or typeOid == 701 then
-      match float.fromString(text)
-        | #some(x) -> #float(x)
-        | #invalidFloat -> other
-    else if typeOid == 1700
-      then #numeric(text)
-      else if typeOid == 25 or typeOid == 1043 or typeOid == 1042 or typeOid == 19 or typeOid == 18
-        then #text(text)
-        else if typeOid == 114 or typeOid == 3802
-          then #json(text)
-          else if typeOid == 17 then
-            match fromHex(text)
-              | #some(bytes) -> #bytes(bytes)
-              | #invalidHex -> other
-          else other
+  match typeOid
+    | 16 -> #bool(text == "t")
+    | 20 | 21 | 23 | 26 -> int.fromString(text) \mapSome { n -> #int(n) } \someOr(other)
+    | 700 | 701 -> float.fromString(text) \mapSome { x -> #float(x) } \someOr(other)
+    | 1700 -> #numeric(text)
+    | 18 | 19 | 25 | 1042 | 1043 -> #text(text)
+    | 114 | 3802 -> #json(text)
+    | 17 -> fromHex(text) \mapSome { bytes -> #bytes(bytes) } \someOr(other)
+    | _ -> other
 }
 
---| The value of a hex digit's character code, or -1.
-def hexDigit: int -> int = { c ->
-  if c >= 48 and c <= 57
-    then c - 48
-    else if c >= 97 and c <= 102 then c - 87 else if c >= 65 and c <= 70 then c - 55 else -1
+--| The value of the hex digit `c`, a character's code.
+def hexDigit: int -> #some(int) | #notHex = { c ->
+  if
+    | c >= 48 and c <= 57 -> #some(c - 48)
+    | c >= 97 and c <= 102 -> #some(c - 87)
+    | c >= 65 and c <= 70 -> #some(c - 55)
+    | else -> #notHex
 }
 
 --| The bytes of `text`, a `bytea` in PostgreSQL's hex format, `\x` then two digits a byte.
 def fromHex: string -> #some(Array(UInt8)) | #invalidHex = { text ->
-  def codes = array.fromList(list.map(array.toList(string.toUtf8(text)), UInt8.toInt))
-  def length = array.length(codes)
+  if not (text \string.startsWith("\\x")) then #invalidHex else
+    def codes = string.toUtf8(text) \array.toList \skip(2) \map(UInt8.toInt)
 
-  def at = { i ->
-    match array.at(codes, i)
-      | #some(c) -> c
-      | #notFound -> 0
-  }
+    def digits = codes \map(hexDigit) \somes
 
-  if length < 2 or at(0) != 92 or at(1) != 120 or length % 2 != 0 then #invalidHex else
-    def digits = list.map([0..<length - 2], { i -> hexDigit(at(i + 2)) })
-
-    if list.any(digits, { d -> d < 0 }) then #invalidHex else
-      #some(
-        array.fromList(
-          list.map(
-            [0..<(length - 2) // 2]
-            { i ->
-              UInt8.fromInt(hexDigit(at(2 + i * 2)) * 16 + hexDigit(at(3 + i * 2)))
-            }
-          )
-        )
+    if digits \length != codes \length or digits \length % 2 != 0
+      then #invalidHex
+      else #some(
+        digits
+          \chunks(2)
+          \map { pair -> UInt8.fromInt(pair \fold(0) { n, d -> n * 16 + d }) }
+          \array.fromList
       )
 }
 
 --| `bytes` in PostgreSQL's hex format for a `bytea`.
 def toHex: Array(UInt8) -> string = { bytes ->
-  array.fold(bytes, "\\x", { written, b -> written ++ "{UInt8.toInt(b):02x}" })
+  bytes \fold("\\x") { written, b -> written ++ "{UInt8.toInt(b):02x}" }
 }
 
 --| The type OID and the text, or `#null`, that send `value` as a parameter. A string, a `#numeric`

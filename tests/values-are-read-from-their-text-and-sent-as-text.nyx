@@ -32,19 +32,16 @@ def show: Value -> string = { v ->
     | (typeOid, #null) -> "{typeOid} null"
 }
 
-println(
-  list.map(
-    [
-      #null
-      #bool(true)
-      #int(-7)
-      #float(2.5)
-      #numeric("1.10")
-      #text("O'Brien")
-      #bytes(Array[0, 255])
-      #json("[1]")
-      #other(2950, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
-    ]
-    show
-  )
-)
+def parameters: list(Value) = [
+  #null
+  #bool(true)
+  #int(-7)
+  #float(2.5)
+  #numeric("1.10")
+  #text("O'Brien")
+  #bytes(Array[0, 255])
+  #json("[1]")
+  #other(2950, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
+]
+
+println(parameters \map(show))

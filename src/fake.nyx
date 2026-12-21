@@ -10,7 +10,7 @@ export module fake
 
 import (
   nanyx/collections
-  nanyx/tcp as (Connection, Tcp)
+  nanyx/tcp as tcp & (Tcp)
   scram as scram
   value as value & (Value)
   wire as wire & (ClientMessage, Message)
@@ -61,7 +61,7 @@ def iterations: int = 4096
 
 --| The bytes of `messages`, one after another.
 def bytesOf: list(Message) -> Array(UInt8) = { messages ->
-  array.fromList(list.flatMap(messages, { m -> array.toList(wire.encode(m)) }))
+  messages \flatMap { m -> wire.encode(m) \array.toList } \array.fromList
 }
 
 --| An error message with `code` and `message`, of `severity`.
@@ -71,17 +71,13 @@ def errorOf: string, string, string -> Message = { severity, code, message ->
 
 --| The text of `bytes`, or `""` when they aren't UTF-8.
 def textOf: Array(UInt8) -> string = { bytes ->
-  match string.fromUtf8(bytes)
-    | #some(text) -> text
-    | #invalidUtf8 -> ""
+  string.fromUtf8(bytes) ?? ""
 }
 
 --| The SASL client-first message `bytes`, a SASL initial response, holds: its mechanism, its
   length and its data.
 def saslData: Array(UInt8) -> string = { bytes ->
-  match array.findIndex(bytes, { b -> UInt8.toInt(b) == 0 })
-    | #some(zero) -> textOf(array.skip(bytes, zero + 5))
-    | #notFound -> ""
+  bytes \findIndex { b -> b == 0 } \mapSome { zero -> textOf(bytes \skip(zero + 5)) } ?? ""
 }
 
 --| The messages that end signing in: authentication done, what the server says of itself, and
@@ -96,38 +92,16 @@ def signedIn: list(Message) = [
 
 --| The columns `names` of `rows`, each typed by its first value that isn't `#null`.
 def columnsOf: list(string), list(list(Value)) -> list(wire.Column) = { names, rows ->
-  list.map(
-    list.zip(names, [0..<list.length(names)])
-    { (name, i) ->
-      def typed = list.filterMap(
-        rows
-        { row ->
-          match list.at(row, i)
-            | #some(#null) -> #skip
-            | #some(v) -> #some(value.typeOf(v))
-            | #notFound -> #skip
-        }
-      )
-
-      def typeOid = match typed
-        | [first, ...] -> first
-        | [] -> 25
-
-      wire.Column(name = name, typeOid = typeOid)
-    }
-  )
+  names \mapIndexed { i, name ->
+    def typed = rows \map { row -> row \at(i) ?? #null } \find { v -> v != #null }
+    def typeOid = typed \mapSome(value.typeOf) ?? 25
+    wire.Column(name = name, typeOid = typeOid)
+  }
 }
 
 --| The data row of `values`.
 def rowOf: list(Value) -> Message = { values ->
-  #dataRow(
-    list.map(
-      values
-      { v -> match value.encode(v)
-          | (_, encoded) -> encoded
-      }
-    )
-  )
+  #dataRow(values \map { v -> value.encode(v).1 })
 }
 
 --| The messages that describe `answer`'s rows, or say it has none.
@@ -139,28 +113,24 @@ def described: Answer -> list(Message) = {
 
 --| The messages that give `answer`'s rows and command tag.
 def executed: Answer -> list(Message) = {
-  | #rows(_, rows) -> [...list.map(rows, rowOf), #commandComplete("SELECT {list.length(rows)}")]
+  | #rows(_, rows) -> [...rows \map(rowOf), #commandComplete("SELECT {rows \length}")]
   | #done(tag) -> [#commandComplete(tag)]
   | #error(code, message) -> [errorOf("ERROR", code, message)]
 }
 
---| The values of `bound`, the parameters a bind gave, read as `types`, the types the parse gave.
+--| The values of `bound`, the parameters a bind gave, read as `types`, the types the parse gave:
+  one with no type as text, and one that isn't its type's text as its bytes.
 def parametersOf: list(int), list(#some(Array(UInt8)) | #null) -> list(Value) = { types, bound ->
-  list.map(
-    list.zip(bound, [0..<list.length(bound)])
-    { (b, i) ->
-      match b
-        | #null -> #null
-        | #some(bytes) ->
-          def typeOid = match list.at(types, i)
-            | #some(t) -> (if t == 0 then 25 else t)
-            | #notFound -> 25
+  bound \mapIndexed { i, b ->
+    match b
+      | #null -> #null
+      | #some(bytes) ->
+        def typeOid = match types \at(i) ?? 0
+          | 0 -> 25
+          | t -> t
 
-          match value.decode(typeOid, bytes)
-            | #some(v) -> v
-            | #malformed(_) -> #bytes(bytes)
-    }
-  )
+        value.decode(typeOid, bytes) ?? #bytes(bytes)
+  }
 }
 
 --| The fake's answer to `message`, from a connection in `state`, and the state after it.
@@ -175,7 +145,7 @@ def reply
       | (#scramFirst, #password(bytes)) ->
         def clientFirst = saslData(bytes)
 
-        match string.splitOnce(clientFirst, on = ",r=")
+        match clientFirst \string.splitOnce(on = ",r=")
           | #some(_, clientNonce) ->
             def serverFirst = "r={clientNonce}fake,s={scram.base64(salt)},i={iterations}"
 
@@ -205,16 +175,10 @@ def reply
         if state.failed then ([], state) else
           def got = answer(state.sql, state.parameters)
 
-          def failed = match got
-            | #error(_, _) -> true
-            | _ -> false
-
-          (described(got), state with (answer = #some(got), failed = failed))
+          (described(got), state with (answer = #some(got), failed = got is #error(_, _)))
       | (#ready, #execute) ->
         if state.failed then ([], state) else
-          def got = match state.answer
-            | #some(a) -> a
-            | #none -> answer(state.sql, state.parameters)
+          def got = state.answer ?? answer(state.sql, state.parameters)
 
           (executed(got), state with (answer = #none))
       | (#ready, #sync) -> ([#readyForQuery("I")], state with (answer = #none, failed = false))
@@ -258,7 +222,7 @@ def answerAll
           password
           answer
           after
-          array.skip(incoming, used)
+          incoming \skip(used)
           Array[...written, ...bytesOf(messages)]
         )
   }
@@ -267,60 +231,38 @@ def answerAll
   memory, which signs in any user whose password is `password`, and answers each statement with
   `answer` of its text and parameters. It gives what `body` gives: a test of code that uses
   `nanyx.postgres` needs no PostgreSQL running.
+
+  It answers through `tcp.fake`, which doesn't say which connection a write is on, so it answers
+  one connection at a time: a startup message, which starts every connection, starts it afresh.
 export def serve
   : [c] string, ([c] string, list(Value) -> Answer), ([c, Tcp] () -> a) -> a
   = { password, answer, body ->
     memory {
-      -- Each open connection's state, its bytes written but not yet a whole message, and its
-      -- replies not yet read.
-      mut states: Map(int, State) = Map.fromList([])
-      mut incoming: Map(int, Array(UInt8)) = Map.fromList([])
-      mut outgoing: Map(int, Array(UInt8)) = Map.fromList([])
-      mut opened = 0
+      mut state = fresh
+      -- The bytes written but not yet a whole message.
+      mut incoming: Array(UInt8) = Array[]
 
-      use Tcp(
-        openConnection = { _, _ ->
-          opened := opened + 1
-          states := Map.insert(states, opened, fresh)
-          incoming := Map.insert(incoming, opened, Array[])
-          outgoing := Map.insert(outgoing, opened, Array[])
-          #some(Connection(id = opened))
-        }
-        writeBytes = { connection, bytes ->
-          match (
-            Map.get(states, connection.id)
-            Map.get(incoming, connection.id)
-            Map.get(outgoing, connection.id)
+      tcp.fake(
+        { bytes ->
+          -- A client's message starts with its type, a letter; only the startup message, whose
+          -- length comes first, starts with a zero byte.
+          if bytes \at(0) is #some(0) then
+            state := fresh
+            incoming := Array[]
+
+          def (written, after, rest) = answerAll(
+            password
+            answer
+            state
+            Array[...incoming, ...bytes]
+            Array[]
           )
-            | (#some(state), #some(partial), #some(replies)) ->
-              def (written, after, rest) = answerAll(
-                password
-                answer
-                state
-                Array[...partial, ...bytes]
-                Array[]
-              )
 
-              states := Map.insert(states, connection.id, after)
-              incoming := Map.insert(incoming, connection.id, rest)
-              outgoing := Map.insert(outgoing, connection.id, Array[...replies, ...written])
-              #ok
-            | _ -> #other("the connection is closed")
+          state := after
+          incoming := rest
+          written
         }
-        readBytes = { connection, max ->
-          match Map.get(outgoing, connection.id)
-            | #some(replies) ->
-              outgoing := Map.insert(outgoing, connection.id, array.skip(replies, max))
-              #some(array.take(replies, max))
-            | #notFound -> #other("the connection is closed")
-        }
-        closeConnection = { connection ->
-          states := Map.remove(states, connection.id)
-          incoming := Map.remove(incoming, connection.id)
-          outgoing := Map.remove(outgoing, connection.id)
-        }
+        body
       )
-
-      body()
     }
   }

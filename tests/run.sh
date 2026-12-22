@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Runs each test script in a directory, this one or the one given, such as `tests/live`, with `nanyx run`, and compares
-# what it prints with its `.expected` file. Give the compiler to use as NANYX (default: `nanyx` on the PATH).
+# Runs each test script in a directory, `tests/live` or the one given, with `nanyx run`, and compares what it prints
+# with its `.expected` file. Give the compiler to use as NANYX (default: `nanyx` on the PATH).
 #
-# The tests in this directory need no server: they use the fake PostgreSQL. Those in `tests/live` need a PostgreSQL
-# server on localhost:5432 whose `postgres` user has the password `postgres`, as CI starts one:
+# The package's other tests, in this directory, are `@test`s that `nanyx test .` runs against the fake PostgreSQL. The
+# scripts in `tests/live` need a real one, which the test host can't reach: a PostgreSQL server on localhost:5432
+# whose `postgres` user has the password `postgres`, as CI starts one:
 # `docker run --rm -p 5432:5432 -e POSTGRES_PASSWORD=postgres -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 postgres:17`.
 #
 # A script in the package's own directory would be one of its files, so the tests run from a temporary directory
@@ -15,7 +16,7 @@
 set -u
 nanyx="${NANYX:-nanyx}"
 package="$(cd "$(dirname "$0")/.." && pwd)"
-tests="$(cd "${1:-$package/tests}" && pwd)"
+tests="$(cd "${1:-$package/tests/live}" && pwd)"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/nanyx.postgres"

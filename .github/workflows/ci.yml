@@ -38,7 +38,7 @@ jobs:
         run: nanyx format --check src tests tests/live
 
       - name: Run the tests against the fake PostgreSQL
-        run: tests/run.sh
+        run: nanyx test .
 
       # The live tests run against a real PostgreSQL, the version the README says the package is tested with. A
       # connection from the host is checked with SCRAM-SHA-256, which the image trusts unless told otherwise.
@@ -54,7 +54,7 @@ jobs:
           exit 1
 
       - name: Run the tests against PostgreSQL
-        run: tests/run.sh tests/live
+        run: tests/run.sh
 
       - name: Pack the package
         run: nanyx pack .

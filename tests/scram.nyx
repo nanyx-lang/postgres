@@ -1,0 +1,66 @@
+--| SCRAM-SHA-256's exchange, against RFC 7677's example, and its base64.
+module scramTests
+
+import nanyx.postgres/scram as scram
+
+def text: string -> Array(UInt8) = string.toUtf8
+
+-- RFC 4648's base64 examples.
+def encodings = [
+  | plain    | encoded    |
+  | ""       | ""         |
+  | "f"      | "Zg=="     |
+  | "fo"     | "Zm8="     |
+  | "foo"    | "Zm9v"     |
+  | "foob"   | "Zm9vYg==" |
+  | "fooba"  | "Zm9vYmE=" |
+  | "foobar" | "Zm9vYmFy" |
+]
+
+@test(#cases(encodings))
+def `base64 writes RFC 4648's examples and reads them back` = { (plain, encoded) ->
+  assert(scram.base64(text(plain)) == encoded)
+  assert(scram.fromBase64(encoded) == #some(text(plain)))
+}
+
+@test
+def `fromBase64 refuses what isn't base64` = {
+  assert(scram.fromBase64("Zm9v!") == #invalidBase64)
+}
+
+def nonce = "rOprNGfwEbeRWgbNEkqO"
+
+def serverFirst = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+
+@test
+def `the client's messages are RFC 7677's` = {
+  assert(scram.start("user", nonce) == "n,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+
+  match scram.answer("user", "pencil", nonce, serverFirst)
+    | #some(final, expected) ->
+      def proof = "p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
+      assert(final == "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,{proof}")
+      assert(scram.verify("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", expected) == #ok)
+
+      def wrong = scram.verify("v=AAAATRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=", expected)
+
+      assert(
+        wrong == #malformed("the server's signature is wrong, so it doesn't know the password")
+      )
+
+      assert(
+        scram.verify("e=invalid-proof", expected) ==
+          #malformed("the server refused the proof: invalid-proof")
+      )
+    | e -> crash("answer gave {e}")
+}
+
+@test
+def `a server whose nonce doesn't extend the client's is refused` = {
+  def first = "r=somethingElse,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+
+  assert(
+    scram.answer("user", "pencil", nonce, first) ==
+      #malformed("the server's nonce doesn't extend the client's")
+  )
+}

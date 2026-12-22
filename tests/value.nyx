@@ -1,0 +1,62 @@
+--| Values read from the text PostgreSQL sends, and parameters written as text.
+module valueTests
+
+import nanyx.postgres/value as value & (Value)
+
+def text: string -> Array(UInt8) = string.toUtf8
+
+-- Columns of bool, int4, int8, float8, numeric, text, varchar, bytea, jsonb, and a timestamptz,
+-- which has no case of its own, and a bytea that isn't in hex, kept as its text.
+def columns: list(typeOid: int, sent: string, read: Value) = [
+  | typeOid | sent                     | read                                   |
+  | 16      | "t"                      | #bool(true)                            |
+  | 16      | "f"                      | #bool(false)                           |
+  | 23      | "-42"                    | #int(-42)                              |
+  | 20      | "9007199254740993"       | #int(9007199254740993)                 |
+  | 701     | "1.5"                    | #float(1.5)                            |
+  | 1700    | "12.30"                  | #numeric("12.30")                      |
+  | 25      | "héllo"                  | #text("héllo")                         |
+  | 1043    | "varchar"                | #text("varchar")                       |
+  | 17      | "\\x00ff10"              | #bytes(Array[0, 255, 16])              |
+  | 3802    | "[1, 2]"                 | #json("[1, 2]")                        |
+  | 1184    | "2026-12-21 16:52:24+00" | #other(1184, "2026-12-21 16:52:24+00") |
+  | 17      | "not hex"                | #other(17, "not hex")                  |
+]
+
+@test(#cases(columns))
+def `a column is read from its text` = { (typeOid, sent, read) ->
+  assert(value.decode(typeOid, text(sent)) == #some(read))
+}
+
+@test
+def `a text column that isn't UTF-8 is malformed` = {
+  assert(value.decode(25, Array[255, 254]) == #malformed("a value of type 25 isn't UTF-8"))
+}
+
+--| The type `v` is sent as, and its text, or `null` for a null.
+def show: Value -> string = { v ->
+  match value.encode(v)
+    | (typeOid, #some(bytes)) ->
+      match string.fromUtf8(bytes)
+        | #some(written) -> "{typeOid} {written}"
+        | #invalidUtf8 -> "{typeOid} {bytes}"
+    | (typeOid, #null) -> "{typeOid} null"
+}
+
+def parameters: list(sent: Value, shown: string) = [
+  | sent                                                 | shown                                       |
+  | #null                                                | "0 null"                                    |
+  | #bool(true)                                          | "16 t"                                      |
+  | #int(-7)                                             | "20 -7"                                     |
+  | #float(2.5)                                          | "701 2.5"                                   |
+  | #numeric("1.10")                                     | "0 1.10"                                    |
+  | #text("O'Brien")                                     | "0 O'Brien"                                 |
+  | #bytes(Array[0, 255])                                | "17 \\x00ff"                                |
+  | #json("[1]")                                         | "0 [1]"                                     |
+  | #other(2950, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11") | "2950 a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" |
+]
+
+@test(#cases(parameters))
+def `a parameter is sent as its type and text` = { (sent, shown) ->
+  assert(show(sent) == shown)
+}

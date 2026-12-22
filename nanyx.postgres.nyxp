@@ -6,4 +6,5 @@ package = (
   repository = "nanyx-lang/postgres"
   nanyx = "0.88"
   sources = ["src/**/*.nyx"]
+  tests = ["tests/*.nyx"]
 )

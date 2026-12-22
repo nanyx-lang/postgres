@@ -1,0 +1,122 @@
+--| The client against the fake PostgreSQL: signing in with SCRAM, queries with parameters,
+  statements, scripts, and the server's errors.
+module clientTests
+
+import (
+  nanyx/tcp as (Tcp)
+  nanyx.postgres/fake as fake & (Answer)
+  nanyx.postgres/postgres as postgres & (Client, Value)
+)
+
+def settings = (
+  host = "localhost"
+  port = 5432
+  user = "ada"
+  password = "secret"
+  database = "app"
+)
+
+def people = "SELECT name, age FROM people WHERE age > $1"
+
+def insert = "INSERT INTO people (name) VALUES ($1)"
+
+-- The fake's statements: a query of people over an age, an insert, and an error for any other.
+def answer: string, list(Value) -> Answer = { sql, parameters ->
+  match sql
+    | "SELECT name, age FROM people WHERE age > $1" ->
+      #rows(["name", "age"], [[#text("Grace"), #int(85)], [#text("Linus"), #null]])
+    | "INSERT INTO people (name) VALUES ($1)" -> #done("INSERT 0 {parameters \length}")
+    | _ -> #error("42601", "syntax error at or near \"{sql}\"")
+}
+
+--| Runs `body` with a client signed in to the fake, and closes it after.
+def signedIn: [Async, Random] ([Async, Random, Tcp] Client -> ()) -> () = { body ->
+  fake.serve("secret", answer) {
+    match postgres.connect(settings)
+      | #some(client) ->
+        body(client)
+        postgres.close(client)
+      | e -> crash("connect gave {e}")
+  }
+}
+
+@test
+def `a client signs in with SCRAM and knows the server's parameters` = {
+  signedIn { client ->
+    assert("{client}" == "postgres://ada@localhost:5432/app")
+    assert(postgres.parameter(client, "server_version") == #some("17.0 (nanyx.postgres fake)"))
+    assert(postgres.parameter(client, "no_such_thing") == #notFound)
+  }
+}
+
+@test
+def `a wrong password is the server's error 28P01` = {
+  fake.serve("secret", answer) {
+    match postgres.connect(settings with (password = "wrong"))
+      | #serverError(error) ->
+        assert(error.code == "28P01")
+        assert(error.severity == "FATAL")
+        assert(error.message == "password authentication failed")
+      | e -> crash("connect gave {e}")
+  }
+}
+
+@test
+def `a query's rows come back with their columns, read by name` = {
+  signedIn { client ->
+    match postgres.query(client, people, [#int(40)])
+      | #some(result) ->
+        assert(result.command == "SELECT 2")
+        assert(result.columns \map { c -> c.name } == ["name", "age"])
+        assert(postgres.count(result) == 2)
+
+        def read = result.rows \map { row -> (postgres.get(row, "name"), postgres.get(row, "age")) }
+
+        assert(
+          read == [(#some(#text("Grace")), #some(#int(85))), (#some(#text("Linus")), #some(#null))]
+        )
+
+        assert(result.rows \all { row -> postgres.get(row, "height") == #notFound })
+      | e -> crash("query gave {e}")
+  }
+}
+
+@test
+def `execute gives how many rows its statement changed` = {
+  signedIn { client ->
+    assert(postgres.execute(client, insert, [#text("Ada")]) == #some(1))
+  }
+}
+
+@test
+def `the server's error is a serverError, and the connection still answers after it` = {
+  signedIn { client ->
+    match postgres.query(client, "nonsense", [#bool(true), #null, #bytes(Array[1, 2])])
+      | #serverError(error) ->
+        assert(error.code == "42601")
+        assert(error.severity == "ERROR")
+        assert(error.message == "syntax error at or near \"nonsense\"")
+      | e -> crash("query gave {e}")
+
+    assert(postgres.execute(client, insert, [#text("Bob")]) == #some(1))
+  }
+}
+
+@test
+def `a script gives each statement's result` = {
+  signedIn { client ->
+    match postgres.script(client, people)
+      | #some(results) ->
+        assert(results \map { r -> r.command } == ["SELECT 2"])
+        assert(results \map { r -> r.rows \length } == [2])
+      | e -> crash("script gave {e}")
+  }
+}
+
+@test
+def `count reads the command tag's last number, or 0` = {
+  def result = { command -> postgres.Result(columns = [], rows = [], command = command) }
+  assert(postgres.count(result("UPDATE 3")) == 3)
+  assert(postgres.count(result("INSERT 0 5")) == 5)
+  assert(postgres.count(result("CREATE TABLE")) == 0)
+}

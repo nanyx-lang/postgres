@@ -138,17 +138,20 @@ fake.serve("secret", answer, remember)
 -- [[(name, #text(Ada))]]
 ```
 
+In a package's own tests, `fake.serve` works the same inside a `@test`. A test file that names `Tcp` in a signature
+imports it with `import nanyx/tcp as (Tcp)`, since the test host's prelude doesn't bring it in.
+
 ## Tests
 
-`tests/run.sh` runs each script in `tests` with `nanyx run` and compares what it prints with its `.expected` file. The
-scripts there need no server: they check SHA-256, HMAC, PBKDF2 and SCRAM against their standards' test vectors, the
-wire protocol and values, and the client against the fake. `tests/run.sh tests/live` runs those in `tests/live`
-against a real PostgreSQL, as CI does:
+`nanyx test .` runs the package's tests, in `tests`, with no server: they check SHA-256, HMAC, PBKDF2 and SCRAM
+against their standards' test vectors, the wire protocol and values, and the client against the fake. The test host
+has no network, so the tests that need a real PostgreSQL are scripts, in `tests/live`: `tests/run.sh` runs each with
+`nanyx run` and compares what it prints with its `.expected` file, as CI does:
 
 ```bash
 docker run --rm -d -p 5432:5432 --name nyx-postgres -e POSTGRES_PASSWORD=postgres \
   -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 postgres:17
-tests/run.sh tests/live
+tests/run.sh
 docker stop nyx-postgres
 ```
 

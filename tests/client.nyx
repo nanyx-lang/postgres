@@ -5,7 +5,7 @@ module clientTests
 import (
   nanyx/tcp as tcp & (Tcp)
   nanyx.postgres/fake as fake & (Answer)
-  nanyx.postgres/postgres as postgres & (Client, Value)
+  nanyx.postgres/postgres as postgres & (Client, Postgres, PostgresError, Value)
 )
 
 def settings = (
@@ -29,12 +29,12 @@ def answer: string, list(Value) -> Answer = { sql, parameters ->
     | _ -> #error("42601", "syntax error at or near \"{sql}\"")
 }
 
---| Runs `body` with a client signed in to the fake, and closes it after.
-def signedIn: [Async, Random] ([Async, Random, Tcp] Client -> ()) -> () = { body ->
+--| Runs `body` on a client signed in to the fake, which it is given, and closes it after.
+def signedIn: [Async, Random] ([Async, Postgres] Client -> ()) -> () = { body ->
   fake.serve("secret", answer) {
     match postgres.connect(settings)
       | #some(client) ->
-        body(client)
+        postgres.using(client) { body(client) }
         postgres.close(client)
       | e -> crash("connect gave {e}")
   }
@@ -64,7 +64,7 @@ def `a wrong password is the server's error 28P01` = {
 @test
 def `a query's rows come back with their columns, read by name` = {
   signedIn { client ->
-    match postgres.query(client, people, [#int(40)])
+    match postgres.query(people, [#int(40)])
       | #some(result) ->
         assert(result.command == "SELECT 2")
         assert(result.columns \map { c -> c.name } == ["name", "age"])
@@ -84,28 +84,28 @@ def `a query's rows come back with their columns, read by name` = {
 @test
 def `execute gives how many rows its statement changed` = {
   signedIn { client ->
-    assert(postgres.execute(client, insert, [#text("Ada")]) == #some(1))
+    assert(postgres.execute(insert, [#text("Ada")]) == #some(1))
   }
 }
 
 @test
 def `the server's error is a serverError, and the connection still answers after it` = {
   signedIn { client ->
-    match postgres.query(client, "nonsense", [#bool(true), #null, #bytes(Array[1, 2])])
+    match postgres.query("nonsense", [#bool(true), #null, #bytes(Array[1, 2])])
       | #serverError(error) ->
         assert(error.code == "42601")
         assert(error.severity == "ERROR")
         assert(error.message == "syntax error at or near \"nonsense\"")
       | e -> crash("query gave {e}")
 
-    assert(postgres.execute(client, insert, [#text("Bob")]) == #some(1))
+    assert(postgres.execute(insert, [#text("Bob")]) == #some(1))
   }
 }
 
 @test
 def `a script gives each statement's result` = {
   signedIn { client ->
-    match postgres.script(client, people)
+    match postgres.script(people)
       | #some(results) ->
         assert(results \map { r -> r.command } == ["SELECT 2"])
         assert(results \map { r -> r.rows \length } == [2])
@@ -155,7 +155,7 @@ def `an SSL request answered with neither S nor N is malformed` = {
 }
 
 @test
-def `withClient signs in once, and the next is lent the connection with its parameters` = {
+def `withClient signs in once, and the next is lent the connection` = {
   memory {
     -- Signing in draws the nonce's random bits, so they say whether it was done.
     mut drawn = 0
@@ -168,17 +168,14 @@ def `withClient signs in once, and the next is lent the connection with its para
     )
 
     fake.serve("secret", answer) {
-      def version = { _ ->
-        postgres.withClient(settings) { client ->
-          assert(postgres.execute(client, insert, [#text("Ada")]) == #some(1))
-          postgres.parameter(client, "server_version")
-        }
+      def add = { _ ->
+        postgres.withClient(settings) { postgres.execute(insert, [#text("Ada")]) }
       }
 
-      assert(version() == #some(#some("17.0 (nanyx.postgres fake)")))
+      assert(add() == #some(#some(1)))
       def once = drawn
       assert(once > 0)
-      assert(version() == #some(#some("17.0 (nanyx.postgres fake)")))
+      assert(add() == #some(#some(1)))
       assert(drawn == once)
     }
   }
@@ -187,23 +184,65 @@ def `withClient signs in once, and the next is lent the connection with its para
 @test
 def `withClient doesn't lend a connection to one with another password` = {
   fake.serve("secret", answer) {
-    assert(postgres.withClient(settings) { _ -> 1 } == #some(1))
+    assert(postgres.withClient(settings) { 1 } == #some(1))
 
-    match postgres.withClient(settings with (password = "wrong")) { _ -> 2 }
+    match postgres.withClient(settings with (password = "wrong")) { 2 }
       | #serverError(error) -> assert(error.code == "28P01")
       | e -> crash("withClient gave {e}")
   }
 }
 
+def addPerson: [Async, Postgres] string -> #some(int) | PostgresError = { name ->
+  postgres.execute(insert, [#text(name)])
+}
+
 @test
-def `a client kept after withClient is done can't be used` = {
-  fake.serve("secret", answer) {
-    match postgres.withClient(settings) { client -> client }
-      | #some(client) ->
-        postgres.close(client)
-        assert(postgres.execute(client, insert, [#text("Ada")]) is #connectionFailed(_))
-      | e -> crash("withClient gave {e}")
+def `a test provides a Postgres of its own, with no server` = {
+  use Postgres(
+    runQuery = { sql, parameters ->
+      assert(sql == insert)
+      assert(parameters == [#text("Ada")])
+      #some(columns = [], rows = [], command = "INSERT 0 1")
+    }
+    runScript = { _ -> #closed }
+  )
+
+  assert(addPerson("Ada") == #some(1))
+  assert(postgres.script("SELECT 1") == #closed)
+}
+
+-- Two databases at once: a context for what each holds says which one a function uses.
+context People = (addPersonTo: [Async] string -> #some(int) | PostgresError)
+
+context Orders = (addOrderTo: [Async] string -> #some(int) | PostgresError)
+
+def addBoth: [Async, People, Orders] () -> list(#some(int) | PostgresError) = {
+  [addPersonTo("Ada"), addOrderTo("Tea")]
+}
+
+@test
+def `two databases at once are each reached through a context of their own` = {
+  -- A server that knows only the statement `known`.
+  def only = { (known: string) ->
+    { (sql: string), (_: list(Value)) ->
+      if sql == known then #done("INSERT 0 1") else #error("42601", sql)
+    }
   }
+
+  def given = fake.serve("secret", only("person")) {
+    postgres.withClient(settings) {
+      use People(addPersonTo = { name -> postgres.execute("person", [#text(name)]) })
+
+      fake.serve("secret", only("order")) {
+        postgres.withClient(settings) {
+          use Orders(addOrderTo = { name -> postgres.execute("order", [#text(name)]) })
+          addBoth()
+        }
+      }
+    }
+  }
+
+  assert(given == #some(#some([#some(1), #some(1)])))
 }
 
 @test
@@ -222,7 +261,7 @@ def `withClientOver doesn't lend a connection secured another way` = {
       -- The bits signing in drew, none when a connection was lent that had signed in.
       def drawnBy = { tls ->
         def before = drawn
-        assert(postgres.withClientOver(settings, tls) { _ -> () } is #some(_))
+        assert(postgres.withClientOver(settings, tls) { () } is #some(_))
         drawn - before
       }
 

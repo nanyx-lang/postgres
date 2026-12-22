@@ -1,6 +1,6 @@
 ::install nanyx.postgres ./nanyx.postgres
 
-import nanyx.postgres/postgres as postgres & (Client, Tls)
+import nanyx.postgres/postgres as postgres & (Tls)
 
 def settings = (
   host = "localhost"
@@ -14,11 +14,9 @@ def settings = (
 def encrypted: [Async, Console, Random, Tcp] Tls -> () = { tls ->
   match postgres.connectWith(settings, tls)
     | #some(client) ->
-      def asked = postgres.query(
-        client
-        "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"
-        []
-      )
+      def asked = postgres.using(client) {
+        postgres.query("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()", [])
+      }
 
       match asked
         | #some(result) -> println(result.rows \map { row -> postgres.get(row, "ssl") })

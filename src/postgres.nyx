@@ -1,17 +1,20 @@
 --| A client for PostgreSQL, written over the `Tcp` context a host provides, so it runs under any host
   that provides it: the console host and the HTTP host under `nanyx run`.
 
-  [`connect`] opens a connection and signs in, with SCRAM-SHA-256, PostgreSQL's default, or a
-  password sent as it is when the server asks for that. [`query`] runs a statement with parameters,
-  `$1`, `$2` and so on, and gives its rows; [`execute`] runs one and gives how many rows it changed;
-  [`script`] runs several statements, with no parameters, such as a schema. Each gives its answer,
-  or why there is none as a [`PostgresError`]: an error PostgreSQL sends back is a [`ServerError`],
-  with its SQLSTATE code, and nothing crashes the program. [`connect`] encrypts the connection
-  with TLS when the server offers it; [`connectWith`] says whether TLS is required and how the
-  server's certificate is checked, as a [`Tls`].
+  Code that uses a database requires the [`Postgres`] context. [`query`] runs a statement with
+  parameters, `$1`, `$2` and so on, and gives its rows; [`execute`] runs one and gives how many rows
+  it changed; [`script`] runs several statements, with no parameters, such as a schema. Each gives
+  its answer, or why there is none as a [`PostgresError`]: an error PostgreSQL sends back is a
+  [`ServerError`], with its SQLSTATE code, and nothing crashes the program.
 
-  [`withClient`] is what a request handler uses: it borrows a connection an earlier request signed
-  in, when there is one, and gives it back once a function is done with it.
+  [`withClient`] provides `Postgres`, and is what a request handler uses: it borrows a connection an
+  earlier request signed in, when there is one, and gives it back once a function is done with it.
+  [`connect`] opens a connection of the program's own, which [`using`] provides `Postgres` from.
+
+  Either signs in with SCRAM-SHA-256, PostgreSQL's default, or a password sent as it is when the
+  server asks for that, and encrypts the connection with TLS when the server offers it;
+  [`withClientOver`] and [`connectWith`] say whether TLS is required and how the server's certificate
+  is checked, as a [`Tls`].
 export module postgres
 
 export value (Value)
@@ -28,7 +31,8 @@ import (
   wire as wire & (Column, Message)
 )
 
---| A connection to a PostgreSQL server, signed in, which [`connect`] opens and [`close`] closes.
+--| A connection to a PostgreSQL server, signed in, which [`connect`] opens, [`using`] runs
+  statements on and [`close`] closes.
   It also holds what the server said about itself as it started, such as its `server_version`.
 export type Client = private (
   connection: Connection
@@ -78,6 +82,16 @@ export type Row = list((string, Value))
 --| What a statement gave: its columns, its rows and its command tag, such as `SELECT 2` or
   `INSERT 0 1`. A statement that gives no rows, such as an `UPDATE`, has no columns.
 export type Result = (columns: list(Column), rows: list(Row), command: string)
+
+--| A database to run statements on: [`withClient`] and [`using`] provide it over a connection, and
+  a test can provide one of its own, with `use Postgres(...)`. [`query`], [`execute`] and [`script`]
+  are how to call it.
+export context Postgres = (
+  --| Runs one statement, with the parameters for its `$1`, `$2` and so on, and gives its rows.
+  runQuery: [Async] (string, list(Value)) -> #some(Result) | PostgresError
+  --| Runs any number of statements separated by `;`, and gives each one's result, in order.
+  runScript: [Async] string -> #some(list(Result)) | PostgresError
+)
 
 --| The value of `key` in `pairs`, each a key and its value, or `#notFound`.
 def lookup: list((string, a)), string -> #some(a) | #notFound = { pairs, key ->
@@ -365,19 +379,6 @@ def poolKey: Settings, Tls -> string = { settings, tls ->
   ] \string.join("\n")
 }
 
---| What the next to borrow `client`'s connection must know: what the server said about itself as
-  the session started, each name and value on a line of its own.
-def kept: Client -> Array(UInt8) = { client ->
-  client.parameters \flatMap { (name, v) -> [name, v] } \string.join("\n") \string.toUtf8
-}
-
---| The parameters [`kept`] wrote as `lines`.
-def parametersIn: list(string) -> list((string, string)) = { lines ->
-  match lines
-    | [name, v, ...rest] -> [(name, v), ...parametersIn(rest)]
-    | _ -> []
-}
-
 --| Ends whatever a borrower left on the connection: an open transaction, and then its settings,
   temporary tables, locks and prepared statements. They are messages of their own, since
   `DISCARD ALL` can't run with another statement.
@@ -417,13 +418,9 @@ def borrow: [Async, Random, Tcp] Settings, Tls -> #some(Client) | PostgresError 
     | #some(connection, found) ->
       match found
         | #none -> signIn(connection, settings, tls)
-        | #some(bytes) ->
+        | #some(_) ->
           if isReset(connection) then
-            def lines = (string.fromUtf8(bytes) ?? "") \string.split(on = "\n")
-
-            #some(
-              Client(connection = connection, settings = settings, parameters = parametersIn(lines))
-            )
+            #some(Client(connection = connection, settings = settings, parameters = []))
           else
             -- Nothing of this borrower's has been sent on it, so another can take its place.
             tcp.close(connection)
@@ -431,44 +428,6 @@ def borrow: [Async, Random, Tcp] Settings, Tls -> #some(Client) | PostgresError 
     | #timeout -> #timeout
     | e -> fromTcp(e)
 }
-
---| Runs `body` with a client signed in as `settings` say, and gives what it gives, or why there is
-  no client. The connection is one an earlier call was done with, when the host keeps one, so that
-  only the first has to connect and sign in; the HTTP host keeps them from one request to the next.
-  No one else uses it while `body` runs.
-
-  Once `body` is done, a transaction it left open is rolled back, and what it changed in the session,
-  such as with `SET`, is undone, so that the next starts afresh. The client can't be used afterwards.
-  Do slow work that needs no database outside `body`: the host lends only so many connections at
-  once, and a call within `body` takes another.
-
-  The connection is encrypted when the server offers TLS, as [`connect`]'s is; [`withClientOver`]
-  chooses otherwise.
-export def withClient
-  : [c, Async, Random, Tcp]
-    Settings, ([c, Async, Random, Tcp] Client -> a) -> #some(a) | PostgresError
-  = { settings, body ->
-    withClientOver(settings, #prefer, body)
-  }
-
---| Runs `body` with a client, as [`withClient`] does, on a connection secured with TLS as `tls`
-  says, as [`connectWith`]'s is. A connection secured one way isn't used for a call that asks for
-  another.
-export def withClientOver
-  : [c, Async, Random, Tcp]
-    Settings, Tls, ([c, Async, Random, Tcp] Client -> a) -> #some(a) | PostgresError
-  = { settings, tls, body ->
-    match borrow(settings, tls)
-      | #some(client) ->
-        def given = body(client)
-
-        match send(readerOf(client.connection), reset)
-          | ok -> tcp.giveBack(client.connection, kept(client))
-          | _ -> tcp.close(client.connection)
-
-        #some(given)
-      | e -> e
-  }
 
 -- Running statements
 
@@ -562,11 +521,8 @@ def run
     }
   }
 
---| Runs `sql`, one statement, with `parameters` for its `$1`, `$2` and so on, in order, and gives
-  its rows: `query(client, "SELECT name FROM people WHERE age > $1", [#int(40)])`. A parameter is
-  sent apart from the statement, so a value needs no quoting and can't change what the statement
-  does.
-export def query
+--| Runs `sql`, one statement, with `parameters`, on `client`'s connection.
+def queryOn
   : [Async, Tcp] Client, string, list(Value) -> #some(Result) | PostgresError
   = { client, sql, parameters ->
     def (typeOids, values) = parameters \map(value.encode) \unzip
@@ -584,13 +540,69 @@ export def query
     }
   }
 
+-- Providing `Postgres`
+
+--| Runs `body` with `Postgres` provided over `client`'s connection, and gives what it gives:
+  `using(client) { query("SELECT 1", []) }`. The connection stays open after it.
+export def using: [c, Tcp] Client, ([c, Postgres] () -> a) -> a = { client, body ->
+  use Postgres(
+    runQuery = { sql, parameters -> queryOn(client, sql, parameters) }
+    runScript = { sql -> run(client, wire.query(sql)) }
+  ) in body()
+}
+
+--| Runs `body` with `Postgres` provided over a connection signed in as `settings` say, and gives
+  what it gives, or why there is no connection. The connection is one an earlier call was done with,
+  when the host keeps one, so that only the first has to connect and sign in; the HTTP host keeps
+  them from one request to the next. No one else uses it while `body` runs.
+
+  Once `body` is done, a transaction it left open is rolled back, and what it changed in the session,
+  such as with `SET`, is undone, so that the next starts afresh. Do slow work that needs no database
+  outside `body`: the host lends only so many connections at once, and a call within `body` takes
+  another.
+
+  The connection is encrypted when the server offers TLS, as [`connect`]'s is; [`withClientOver`]
+  chooses otherwise.
+export def withClient
+  : [c, Async, Random, Tcp] Settings, ([c, Postgres] () -> a) -> #some(a) | PostgresError
+  = { settings, body ->
+    withClientOver(settings, #prefer, body)
+  }
+
+--| Runs `body` with `Postgres`, as [`withClient`] does, over a connection secured with TLS as `tls`
+  says, as [`connectWith`]'s is. A connection secured one way isn't used for a call that asks for
+  another.
+export def withClientOver
+  : [c, Async, Random, Tcp] Settings, Tls, ([c, Postgres] () -> a) -> #some(a) | PostgresError
+  = { settings, tls, body ->
+    match borrow(settings, tls)
+      | #some(client) ->
+        def given = using(client, body)
+
+        match send(readerOf(client.connection), reset)
+          | ok -> tcp.giveBack(client.connection, Array[])
+          | _ -> tcp.close(client.connection)
+
+        #some(given)
+      | e -> e
+  }
+
+--| Runs `sql`, one statement, with `parameters` for its `$1`, `$2` and so on, in order, and gives
+  its rows: `query("SELECT name FROM people WHERE age > $1", [#int(40)])`. A parameter is sent apart
+  from the statement, so a value needs no quoting and can't change what the statement does.
+export def query
+  : [Async, Postgres] string, list(Value) -> #some(Result) | PostgresError
+  = { sql, parameters ->
+    runQuery(sql, parameters)
+  }
+
 --| Runs `sql`, one statement, with `parameters`, as [`query`] does, and gives how many rows it
   inserted, changed, deleted or gave, as its command tag says, or 0 for a statement whose tag has
   no count, such as `CREATE TABLE`.
 export def execute
-  : [Async, Tcp] Client, string, list(Value) -> #some(int) | PostgresError
-  = { client, sql, parameters ->
-    query(client, sql, parameters) \mapSome(count)
+  : [Async, Postgres] string, list(Value) -> #some(int) | PostgresError
+  = { sql, parameters ->
+    query(sql, parameters) \mapSome(count)
   }
 
 --| How many rows `result`'s command tag says its statement inserted, changed, deleted or gave, such
@@ -602,8 +614,6 @@ export def count: Result -> int = { result ->
 --| Runs `sql`, any number of statements separated by `;`, with no parameters, and gives each one's
   result, in order. Unless the statements say otherwise, they run in one transaction, so an error
   in one undoes those before it.
-export def script
-  : [Async, Tcp] Client, string -> #some(list(Result)) | PostgresError
-  = { client, sql ->
-    run(client, wire.query(sql))
-  }
+export def script: [Async, Postgres] string -> #some(list(Result)) | PostgresError = { sql ->
+  runScript(sql)
+}

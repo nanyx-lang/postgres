@@ -9,7 +9,10 @@
   [`encode`] writes a server's.
 export module wire
 
-import nanyx/collections
+import (
+  nanyx/collections
+  nanyx/encoding as encoding
+)
 
 --| A column of the rows a statement gives: its name, and the type PostgreSQL gives its values, by
   its OID, such as 23 for `integer` and 25 for `text`.
@@ -47,43 +50,29 @@ export type Message =
   | #notification(int, string, string)
   | #other(string, Array(UInt8))
 
---| What [`parse`] found at a place in the bytes it was given: a message and where the next one
-  starts, more bytes needed before there is a whole one, or bytes that aren't a message, with why.
+--| What [`parse`] found at a place in the bytes it was given, as `tcp.readNext` asks for it: a message
+  and where the next one starts, how many bytes a message there needs when there isn't a whole one,
+  or bytes that aren't a message, with why.
 export type Parsed =
-  | #message(Message, int)
-  | #incomplete
+  | #some(Message, int)
+  | #incomplete(int)
   | #malformed(string)
 
 -- Writing
 
---| `n` as one byte, its low eight bits.
-def octet: int -> UInt8 = { n ->
-  UInt8.fromInt(n \int.bitAnd(0xff))
-}
-
 --| `n` as two bytes, high byte first.
 export def int16: int -> Array(UInt8) = { n ->
-  Array[octet(n \int.shiftRight(8)), octet(n)]
+  encoding.toBigEndian(n, 2)
 }
 
 --| `n` as four bytes, high byte first.
 export def int32: int -> Array(UInt8) = { n ->
-  Array[
-    octet(n \int.shiftRight(24))
-    octet(n \int.shiftRight(16))
-    octet(n \int.shiftRight(8))
-    octet(n)
-  ]
+  encoding.toBigEndian(n, 4)
 }
 
 --| `text` as UTF-8, ended with a zero byte.
 export def cstring: string -> Array(UInt8) = { text ->
   Array[...string.toUtf8(text), 0]
-}
-
---| `parts`, one after another.
-def joined: list(Array(UInt8)) -> Array(UInt8) = { parts ->
-  parts \flatMap(array.toList) \array.fromList
 }
 
 --| `bytes`, after its length as four bytes, which counts them too.
@@ -93,7 +82,7 @@ def counted: Array(UInt8) -> Array(UInt8) = { bytes ->
 
 --| The message of type `kind`, such as `Q`, made of `parts`: its type byte, its length and its body.
 def message: string, list(Array(UInt8)) -> Array(UInt8) = { kind, parts ->
-  Array[...string.toUtf8(kind), ...counted(joined(parts))]
+  Array[...string.toUtf8(kind), ...counted(array.concat(parts))]
 }
 
 --| The startup message, which opens a session as `user` on `database` with the protocol 3.0, and
@@ -107,7 +96,7 @@ export def startup: string, string -> Array(UInt8) = { user, database ->
   ]
 
   counted(
-    joined(
+    array.concat(
       [int32(196608), ...parameters \flatMap { (name, v) -> [cstring(name), cstring(v)] }, Array[0]]
     )
   )
@@ -178,21 +167,14 @@ def octetAt: Array(UInt8), int -> int = { bytes, i ->
   UInt8.toInt(bytes \at(i) ?? 0)
 }
 
---| The `size` bytes at `at` of `bytes`, high byte first, as a signed number.
-def signedAt: Array(UInt8), int, int -> int = { bytes, at, size ->
-  def n = [0..<size] \fold(0) { n, i -> n \int.shiftLeft(8) \int.bitOr(octetAt(bytes, at + i)) }
-  def half = 1 \int.shiftLeft(size * 8 - 1)
-  if n >= half then n - half * 2 else n
-}
-
---| The two bytes at `at` of `bytes`, high byte first, as a signed number.
+--| The two bytes at `at` of `bytes`, high byte first, as a signed number, or 0 past their end.
 def int16At: Array(UInt8), int -> int = { bytes, at ->
-  signedAt(bytes, at, 2)
+  encoding.signedBigEndianAt(bytes, at, 2) ?? 0
 }
 
---| The four bytes at `at` of `bytes`, high byte first, as a signed number.
+--| The four bytes at `at` of `bytes`, high byte first, as a signed number, or 0 past their end.
 def int32At: Array(UInt8), int -> int = { bytes, at ->
-  signedAt(bytes, at, 4)
+  encoding.signedBigEndianAt(bytes, at, 4) ?? 0
 }
 
 --| The `length` bytes at `at` of `bytes`.
@@ -354,18 +336,18 @@ def messageOf: string, Body -> #some(Message) | #malformed(string) = { kind, bod
 }
 
 --| The message at `start` in `bytes`, and where the next one starts; or `#incomplete` when they
-  hold only part of one, so that the caller reads more and tries again.
+  hold only part of one, with how many bytes it needs, as far as they say.
 export def parse: Array(UInt8), int -> Parsed = { bytes, start ->
   def length = int32At(bytes, start + 1)
   def end = start + 1 + length
 
   if
-    | bytes \length < start + 5 -> #incomplete
+    | bytes \length < start + 5 -> #incomplete(5)
     | length < 4 -> #malformed("a message's length is {length}")
-    | bytes \length < end -> #incomplete
+    | bytes \length < end -> #incomplete(end - start)
     | else ->
       match messageOf(letterAt(bytes, start), Body(bytes = bytes, at = start + 5, end = end))
-        | #some(message) -> #message(message, end)
+        | #some(message) -> #some(message, end)
         | #malformed(why) -> #malformed(why)
 }
 
@@ -387,7 +369,8 @@ export type ClientMessage =
   | #terminate
   | #other(string)
 
---| What [`parseClient`] found at a place in the bytes it was given, as [`Parsed`] is for a server's.
+--| What [`parseClient`] found at a place in the bytes it was given: a message and where the next one
+  starts, only part of one, or bytes that aren't a message, with why.
 export type ParsedClient =
   | #message(ClientMessage, int)
   | #incomplete
@@ -453,7 +436,9 @@ export def parseClient: Array(UInt8), int, bool -> ParsedClient = { bytes, start
 
 --| The fields of an error or a notice, each its code and value.
 def fieldsBytes: list((string, string)) -> Array(UInt8) = { fields ->
-  joined([...fields \map { (code, v) -> Array[...string.toUtf8(code), ...cstring(v)] }, Array[0]])
+  array.concat(
+    [...fields \map { (code, v) -> Array[...string.toUtf8(code), ...cstring(v)] }, Array[0]]
+  )
 }
 
 --| The bytes of `message`, as a server writes it.
@@ -475,7 +460,7 @@ export def encode: Message -> Array(UInt8) = {
   | #notice(fields) -> message("N", [fieldsBytes(fields)])
   | #rowDescription(columns) ->
     def column = { c ->
-      joined(
+      array.concat(
         [cstring(c.name), int32(0), int16(0), int32(c.typeOid), int16(-1), int32(-1), int16(0)]
       )
     }

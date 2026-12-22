@@ -1,32 +1,7 @@
---| SCRAM-SHA-256's exchange, against RFC 7677's example, and its base64.
+--| SCRAM-SHA-256's exchange, against RFC 7677's example.
 module scramTests
 
 import nanyx.postgres/scram as scram
-
-def text: string -> Array(UInt8) = string.toUtf8
-
--- RFC 4648's base64 examples.
-def encodings = [
-  | plain    | encoded    |
-  | ""       | ""         |
-  | "f"      | "Zg=="     |
-  | "fo"     | "Zm8="     |
-  | "foo"    | "Zm9v"     |
-  | "foob"   | "Zm9vYg==" |
-  | "fooba"  | "Zm9vYmE=" |
-  | "foobar" | "Zm9vYmFy" |
-]
-
-@test(#cases(encodings))
-def `base64 writes RFC 4648's examples and reads them back` = { (plain, encoded) ->
-  assert(scram.base64(text(plain)) == encoded)
-  assert(scram.fromBase64(encoded) == #some(text(plain)))
-}
-
-@test
-def `fromBase64 refuses what isn't base64` = {
-  assert(scram.fromBase64("Zm9v!") == #invalidBase64)
-}
 
 def nonce = "rOprNGfwEbeRWgbNEkqO"
 

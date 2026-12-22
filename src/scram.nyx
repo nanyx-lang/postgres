@@ -4,66 +4,19 @@
 
   [`start`] writes the client's first message, [`answer`] its final one from the server's first,
   and [`verify`] checks the server's final message. [`check`] is the server's side, as a fake
-  server takes it. [`base64`] and [`fromBase64`] write and read the base64 the messages carry their
-  bytes in.
+  server takes it.
 export module scram
 
 import (
   nanyx/collections
-  hash as hash
+  nanyx/crypto as crypto
+  nanyx/encoding as encoding
 )
 
---| The 64 characters of base64, in order.
-def alphabet: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-
---| The base64 character for the low six bits of `n`.
-def digit: int -> string = { n ->
-  alphabet \string.substring(start = n \int.bitAnd(63), length = 1)
-}
-
---| `bytes` written in base64, with `=` padding.
-export def base64: Array(UInt8) -> string = { bytes ->
-  def group = { (chunk: list(UInt8)) ->
-    def n = [0..2] \fold(0) { n, i ->
-      n \int.shiftLeft(8) \int.bitOr(UInt8.toInt(chunk \at(i) ?? 0))
-    }
-
-    def digits = [18, 12, 6, 0] \map { shift -> digit(n \int.shiftRight(shift)) }
-    string.concat(digits \take(chunk \length + 1)) ++ string.repeat("=", 3 - chunk \length)
-  }
-
-  bytes \array.toList \chunks(3) \map(group) \string.concat
-}
-
---| The six bits the base64 character `c` stands for, or `#notBase64` for a character that isn't one.
-def valueOf: int -> #some(int) | #notBase64 = { c ->
-  if
-    | c >= 65 and c <= 90 -> #some(c - 65)
-    | c >= 97 and c <= 122 -> #some(c - 71)
-    | c >= 48 and c <= 57 -> #some(c + 4)
-    | c == 43 -> #some(62)
-    | c == 47 -> #some(63)
-    | else -> #notBase64
-}
-
---| The bytes `values`, the six bits of each of up to four base64 characters, write.
-def bytesOfGroup: list(int) -> list(UInt8) = { values ->
-  def n = [0..3] \fold(0) { n, i -> n \int.shiftLeft(6) \int.bitOr(values \at(i) ?? 0) }
-
-  [16, 8, 0]
-    \take(values \length - 1)
-    \map { shift -> UInt8.fromInt(n \int.shiftRight(shift) \int.bitAnd(0xff)) }
-}
-
---| The bytes `text` writes in base64, or `#invalidBase64`.
-export def fromBase64: string -> #some(Array(UInt8)) | #invalidBase64 = { text ->
-  def values = string.toUtf8(text) \array.toList \map(UInt8.toInt) \filter { != 61 } \map(valueOf)
-
-  def digits = values \somes
-
-  if digits \length != values \length or digits \length % 4 == 1
-    then #invalidBase64
-    else #some(digits \chunks(4) \flatMap(bytesOfGroup) \array.fromList)
+--| `xs` and `ys`, bytes of the same length, combined with exclusive or.
+def xor: Array(UInt8), Array(UInt8) -> Array(UInt8) = { xs, ys ->
+  def byteAt = { (bytes: Array(UInt8)), i -> UInt8.toInt(bytes \at(i) ?? 0) }
+  array.init(xs \length) { i -> UInt8.fromInt(int.bitXor(byteAt(xs, i), byteAt(ys, i))) }
 }
 
 --| The client's first message, from `user` and `nonce`, a fresh random string of printable
@@ -104,7 +57,7 @@ def serverFirst: string, string -> #some(ServerFirst) | #malformed(string) = { m
     def s = try attribute(message, "s") except #notFound -> notScram
     def i = try attribute(message, "i") except #notFound -> notScram
 
-    def salt = try fromBase64(s) except #invalidBase64 -> #malformed(
+    def salt = try encoding.fromBase64(s) except #invalidBase64 -> #malformed(
       "the server's salt isn't base64"
     )
 
@@ -127,13 +80,13 @@ type Keys = (client: Array(UInt8), stored: Array(UInt8), server: Array(UInt8))
 
 --| The keys `password`, salted with `salt` in `iterations` rounds, gives.
 def keysOf: string, Array(UInt8), int -> Keys = { password, salt, iterations ->
-  def salted = hash.hmacKey(hash.pbkdf2(string.toUtf8(password), salt, iterations))
-  def client = hash.hmac(salted, string.toUtf8("Client Key"))
+  def salted = crypto.pbkdf2Sha256(string.toUtf8(password), salt, iterations, 32)
+  def client = crypto.hmacSha256(salted, string.toUtf8("Client Key"))
 
   Keys(
     client = client
-    stored = hash.sha256(client)
-    server = hash.hmac(salted, string.toUtf8("Server Key"))
+    stored = crypto.sha256(client)
+    server = crypto.hmacSha256(salted, string.toUtf8("Server Key"))
   )
 }
 
@@ -152,13 +105,13 @@ export def check
         on = "n,,"
       ) except #notFound -> #refused
 
-      def proof = try fromBase64(written) except #invalidBase64 -> #refused
+      def proof = try encoding.fromBase64(written) except #invalidBase64 -> #refused
       def keys = keysOf(password, salt, iterations)
       def auth = string.toUtf8("{firstBare},{serverFirst},{withoutProof}")
-      def signature = hash.hmac(hash.hmacKey(keys.stored), auth)
+      def signature = crypto.hmacSha256(keys.stored, auth)
 
-      if hash.sha256(hash.xor(proof, signature)) != keys.stored then try #refused
-      return "v={base64(hash.hmac(hash.hmacKey(keys.server), auth))}"
+      if crypto.sha256(xor(proof, signature)) != keys.stored then try #refused
+      return "v={encoding.toBase64(crypto.hmacSha256(keys.server, auth))}"
     }
   }
 
@@ -173,8 +126,8 @@ export def answer
       def keys = keysOf(password, first.salt, first.iterations)
       def withoutProof = "c=biws,r={first.nonce}"
       def auth = string.toUtf8("{bare(user, nonce)},{message},{withoutProof}")
-      def proof = hash.xor(keys.client, hash.hmac(hash.hmacKey(keys.stored), auth))
-      return ("{withoutProof},p={base64(proof)}", hash.hmac(hash.hmacKey(keys.server), auth))
+      def proof = xor(keys.client, crypto.hmacSha256(keys.stored, auth))
+      return ("{withoutProof},p={encoding.toBase64(proof)}", crypto.hmacSha256(keys.server, auth))
     }
   }
 
@@ -183,7 +136,7 @@ export def answer
 export def verify: string, Array(UInt8) -> #ok | #malformed(string) = { message, expected ->
   match attribute(message, "v"), attribute(message, "e")
     | #some(v), _ ->
-      if v == base64(expected)
+      if v == encoding.toBase64(expected)
         then #ok
         else #malformed("the server's signature is wrong, so it doesn't know the password")
     | _, #some(e) -> #malformed("the server refused the proof: {e}")

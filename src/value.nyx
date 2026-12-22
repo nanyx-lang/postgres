@@ -6,7 +6,10 @@
   parameter's. [`typeOf`] gives the type a value is of, as a fake server describes a column.
 export module value
 
-import nanyx/collections
+import (
+  nanyx/collections
+  nanyx/encoding as encoding
+)
 
 --| A value of a column or a parameter. A `#numeric` and a `#json` are their text, such as `"1.50"`
   and `"[1, 2]"`, which are `numeric` and `json` or `jsonb`. A `#text` is any of the string
@@ -48,35 +51,9 @@ def fromText: int, string -> Value = { typeOid, text ->
     | _ -> other
 }
 
---| The value of the hex digit `c`, a character's code.
-def hexDigit: int -> #some(int) | #notHex = { c ->
-  if
-    | c >= 48 and c <= 57 -> #some(c - 48)
-    | c >= 97 and c <= 102 -> #some(c - 87)
-    | c >= 65 and c <= 70 -> #some(c - 55)
-    | else -> #notHex
-}
-
 --| The bytes of `text`, a `bytea` in PostgreSQL's hex format, `\x` then two digits a byte.
 def fromHex: string -> #some(Array(UInt8)) | #invalidHex = { text ->
-  if not (text \string.startsWith("\\x")) then #invalidHex else
-    def codes = string.toUtf8(text) \array.toList \skip(2) \map(UInt8.toInt)
-
-    def digits = codes \map(hexDigit) \somes
-
-    if digits \length != codes \length or digits \length % 2 != 0
-      then #invalidHex
-      else #some(
-        digits
-          \chunks(2)
-          \map { pair -> UInt8.fromInt(pair \fold(0) { n, d -> n * 16 + d }) }
-          \array.fromList
-      )
-}
-
---| `bytes` in PostgreSQL's hex format for a `bytea`.
-def toHex: Array(UInt8) -> string = { bytes ->
-  bytes \fold("\\x") { written, b -> written ++ "{UInt8.toInt(b):02x}" }
+  if text \string.startsWith("\\x") then encoding.fromHex(text \string.skip(2)) else #invalidHex
 }
 
 --| The type OID and the text, or `#null`, that send `value` as a parameter. A string, a `#numeric`
@@ -92,7 +69,7 @@ export def encode: Value -> (int, (#some(Array(UInt8)) | #null)) = { value ->
     | #float(x) -> text(701, "{x}")
     | #numeric(written) -> text(0, written)
     | #text(written) -> text(0, written)
-    | #bytes(bytes) -> text(17, toHex(bytes))
+    | #bytes(bytes) -> text(17, "\\x{encoding.toHex(bytes)}")
     | #json(written) -> text(0, written)
     | #other(typeOid, written) -> text(typeOid, written)
 }

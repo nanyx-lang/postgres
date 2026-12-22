@@ -11,6 +11,7 @@ export module fake
 
 import (
   nanyx/collections
+  nanyx/encoding as encoding
   nanyx/tcp as tcp & (Tcp)
   scram as scram
   value as value & (Value)
@@ -62,7 +63,7 @@ def iterations: int = 4096
 
 --| The bytes of `messages`, one after another.
 def bytesOf: list(Message) -> Array(UInt8) = { messages ->
-  messages \flatMap { m -> wire.encode(m) \array.toList } \array.fromList
+  messages \map(wire.encode) \array.concat
 }
 
 --| An error message with `code` and `message`, of `severity`.
@@ -148,7 +149,7 @@ def reply
 
         match clientFirst \string.splitOnce(on = ",r=")
           | #some(_, clientNonce) ->
-            def serverFirst = "r={clientNonce}fake,s={scram.base64(salt)},i={iterations}"
+            def serverFirst = "r={clientNonce}fake,s={encoding.toBase64(salt)},i={iterations}"
 
             (
               [#authentication(#saslContinue(string.toUtf8(serverFirst)))]

@@ -126,7 +126,7 @@ def readerOf: Connection -> Reader = { connection ->
   more until it is whole. A notice, and a notification no `LISTEN` asked for, are skipped.
 def next: [Async, Tcp] Reader -> #some(Message, Reader) | PostgresError = { reader ->
   match wire.parse(reader.kept, reader.at)
-    | #message(#notice(_), after) | #message(#notification(_, _, _), after) -> next(
+    | #message(#notice(_), after) | #message(#notification(_), after) -> next(
       reader with (at = after)
     )
     | #message(message, after) -> #some(message, reader with (at = after))

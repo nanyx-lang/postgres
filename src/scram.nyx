@@ -36,14 +36,13 @@ export def base64: Array(UInt8) -> string = { bytes ->
 }
 
 --| The six bits the base64 character `c` stands for, or `#notBase64` for a character that isn't one.
-def valueOf: int -> #some(int) | #notBase64 = { c ->
-  if
-    | c >= 65 and c <= 90 -> #some(c - 65)
-    | c >= 97 and c <= 122 -> #some(c - 71)
-    | c >= 48 and c <= 57 -> #some(c + 4)
-    | c == 43 -> #some(62)
-    | c == 47 -> #some(63)
-    | else -> #notBase64
+def valueOf: int -> #some(int) | #notBase64 = {
+  | 65..90 & c -> #some(c - 65)
+  | 97..122 & c -> #some(c - 71)
+  | 48..57 & c -> #some(c + 4)
+  | 43 -> #some(62)
+  | 47 -> #some(63)
+  | _ -> #notBase64
 }
 
 --| The bytes `values`, the six bits of each of up to four base64 characters, write.

@@ -5,7 +5,8 @@
   It knows no SQL. It signs a client in with SCRAM-SHA-256, as PostgreSQL does, checking the
   password it was given, and answers each statement with what a function of the test's gives for
   its text and parameters: rows, a command tag, or an error. A simple query, with several
-  statements, is answered as one statement.
+  statements, is answered as one statement. It agrees when a client asks for TLS, which encrypts
+  nothing here, as `tcp.fake`'s connections don't.
 export module fake
 
 import (
@@ -221,6 +222,9 @@ def answerAll
         state
         Array[]
       )
+      | #message(#sslRequest, used) ->
+        -- It agrees to TLS, which `tcp.fake`'s connections take without encrypting anything.
+        answerAll(password, answer, state, incoming \skip(used), Array[...written, 83])
       | #message(message, used) ->
         def (messages, after) = reply(password, answer, state, message)
 

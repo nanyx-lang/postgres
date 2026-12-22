@@ -6,8 +6,9 @@
   `$1`, `$2` and so on, and gives its rows; [`execute`] runs one and gives how many rows it changed;
   [`script`] runs several statements, with no parameters, such as a schema. Each gives its answer,
   or why there is none as a [`PostgresError`]: an error PostgreSQL sends back is a [`ServerError`],
-  with its SQLSTATE code, and nothing crashes the program. The connection isn't encrypted: TLS
-  isn't supported yet.
+  with its SQLSTATE code, and nothing crashes the program. [`connect`] encrypts the connection
+  with TLS when the server offers it; [`connectWith`] says whether TLS is required and how the
+  server's certificate is checked, as a [`Tls`].
 
   [`withClient`] is what a request handler uses: it borrows a connection an earlier request signed
   in, when there is one, and gives it back once a function is done with it.
@@ -20,7 +21,7 @@ import (
   nanyx/async as (Async)
   nanyx/collections
   nanyx/random as random & (Random)
-  nanyx/tcp as tcp & (Connection, Tcp)
+  nanyx/tcp as tcp & (Connection, Tcp, Trust)
   hash as hash
   scram as scram
   value as value & (Value)
@@ -254,21 +255,76 @@ def started
     }
   }
 
---| Opens a connection to the server `settings` name and signs in, such as
-  `connect((host = "localhost", port = 5432, user = "postgres", password = "secret", database = "postgres"))`.
-export def connect: [Async, Random, Tcp] Settings -> #some(Client) | PostgresError = { settings ->
-  match tcp.connect(settings.host, settings.port)
-    | #some(connection) -> signIn(connection, settings)
-    | e -> fromTcp(e)
+--| Whether a connection is encrypted with TLS, as PostgreSQL's `sslmode` says: `#off`, never, as
+  `disable`; `#prefer`, when the server offers it, without checking its certificate, as `prefer`;
+  or `#require(trust)`, always, refusing a server that doesn't offer it and checking its
+  certificate as `trust` says: `#require(#system)` against the authorities the system trusts, as
+  `verify-full`, `#require(#authority(pem))` against those in `pem`, such as a cloud provider's,
+  and `#require(#unchecked)` not at all, as `require`.
+export type Tls =
+  | #off
+  | #prefer
+  | #require(Trust)
+
+--| Asks the server on `connection`, named `host`, to secure it with TLS, as `tls` says, and gives
+  `#some(())` once it is secured, or once the server has said no to a `#prefer`.
+def secured: [Async, Tcp] Connection, string, Tls -> ok | PostgresError = { connection, host, tls ->
+  def secure = { trust ->
+    match tcp.secure(connection, host, trust)
+      | ok -> ok
+      | e -> fromTcp(e)
+  }
+
+  if tls is #off
+    then ok
+    else proc {
+      try send(readerOf(connection), wire.sslRequest)
+
+      -- One byte, and no more: what follows it must come through TLS.
+      def answer = match tcp.read(connection, 1)
+        | #some(bytes) -> bytes \array.toList \map(UInt8.toInt)
+        | e -> try fromTcp(e)
+
+      match (answer, tls)
+        | ([83], #require(trust)) -> try secure(trust)
+        | ([83], _) -> try secure(#unchecked)
+        | ([78], #require(_)) -> try #connectionFailed(
+          "the server doesn't accept TLS, which is required"
+        )
+        | ([78], _) -> ()
+        | ([], _) -> try #closed
+        | (other, _) -> try #malformed("the server answered the SSL request with {other}")
+
+      return ()
+    }
 }
 
---| Signs in on `connection`, just opened, as `settings` say, or closes it.
-def signIn
-  : [Async, Random, Tcp] Connection, Settings -> #some(Client) | PostgresError
-  = { connection, settings ->
-    def reader = readerOf(connection)
+--| Opens a connection to the server `settings` name and signs in, such as
+  `connect((host = "localhost", port = 5432, user = "postgres", password = "secret", database = "postgres"))`.
+  It encrypts the connection with TLS when the server offers it, as PostgreSQL's own clients do by
+  default, without checking the server's certificate: [`connectWith`] chooses otherwise.
+export def connect: [Async, Random, Tcp] Settings -> #some(Client) | PostgresError = { settings ->
+  connectWith(settings, #prefer)
+}
 
+--| Opens a connection to the server `settings` name, secured with TLS as `tls` says, and signs in,
+  such as `connectWith(settings, #require(#system))` for a server whose certificate an authority
+  the system trusts signed.
+export def connectWith
+  : [Async, Random, Tcp] Settings, Tls -> #some(Client) | PostgresError
+  = { settings, tls ->
+    match tcp.connect(settings.host, settings.port)
+      | #some(connection) -> signIn(connection, settings, tls)
+      | e -> fromTcp(e)
+  }
+
+--| Secures `connection`, just opened, as `tls` says, and signs in on it, or closes it.
+def signIn
+  : [Async, Random, Tcp] Connection, Settings, Tls -> #some(Client) | PostgresError
+  = { connection, settings, tls ->
     def signedIn = proc {
+      try secured(connection, settings.host, tls)
+      def reader = readerOf(connection)
       try send(reader, wire.startup(settings.user, settings.database))
       return try started(reader, settings, [])
     }
@@ -286,9 +342,17 @@ export def close: [Async, Tcp] Client -> () = { client ->
 -- Borrowing a connection
 
 --| What makes connections interchangeable: the server, the database and who is signed in, with a
-  hash of the password, so that one who doesn't know it isn't lent a connection of one who does.
-def poolKey: Settings -> string = { settings ->
-  def secret = settings.password \string.toUtf8 \hash.sha256 \scram.base64
+  hash of the password, so that one who doesn't know it isn't lent a connection of one who does; and
+  `tls`, so that one who asks for a checked certificate isn't lent a connection that wasn't checked.
+def poolKey: Settings, Tls -> string = { settings, tls ->
+  def hashed = { text -> text \string.toUtf8 \hash.sha256 \scram.base64 }
+
+  def security = match tls
+    | #off -> "off"
+    | #prefer -> "prefer"
+    | #require(#unchecked) -> "unchecked"
+    | #require(#system) -> "system"
+    | #require(#authority(pem)) -> "authority {hashed(pem)}"
 
   [
     "postgres"
@@ -296,7 +360,8 @@ def poolKey: Settings -> string = { settings ->
     "{settings.port}"
     settings.user
     settings.database
-    secret
+    hashed(settings.password)
+    security
   ] \string.join("\n")
 }
 
@@ -347,11 +412,11 @@ def isReset: [Async, Tcp] Connection -> bool = { connection ->
 }
 
 --| A client on a connection kept for `settings`, or on a new one when none is.
-def borrow: [Async, Random, Tcp] Settings -> #some(Client) | PostgresError = { settings ->
-  match tcp.borrow(poolKey(settings), settings.host, settings.port)
+def borrow: [Async, Random, Tcp] Settings, Tls -> #some(Client) | PostgresError = { settings, tls ->
+  match tcp.borrow(poolKey(settings, tls), settings.host, settings.port)
     | #some(connection, found) ->
       match found
-        | #none -> signIn(connection, settings)
+        | #none -> signIn(connection, settings, tls)
         | #some(bytes) ->
           if isReset(connection) then
             def lines = (string.fromUtf8(bytes) ?? "") \string.split(on = "\n")
@@ -362,7 +427,7 @@ def borrow: [Async, Random, Tcp] Settings -> #some(Client) | PostgresError = { s
           else
             -- Nothing of this borrower's has been sent on it, so another can take its place.
             tcp.close(connection)
-            borrow(settings)
+            borrow(settings, tls)
     | #timeout -> #timeout
     | e -> fromTcp(e)
 }
@@ -376,11 +441,24 @@ def borrow: [Async, Random, Tcp] Settings -> #some(Client) | PostgresError = { s
   such as with `SET`, is undone, so that the next starts afresh. The client can't be used afterwards.
   Do slow work that needs no database outside `body`: the host lends only so many connections at
   once, and a call within `body` takes another.
+
+  The connection is encrypted when the server offers TLS, as [`connect`]'s is; [`withClientOver`]
+  chooses otherwise.
 export def withClient
   : [c, Async, Random, Tcp]
     Settings, ([c, Async, Random, Tcp] Client -> a) -> #some(a) | PostgresError
   = { settings, body ->
-    match borrow(settings)
+    withClientOver(settings, #prefer, body)
+  }
+
+--| Runs `body` with a client, as [`withClient`] does, on a connection secured with TLS as `tls`
+  says, as [`connectWith`]'s is. A connection secured one way isn't used for a call that asks for
+  another.
+export def withClientOver
+  : [c, Async, Random, Tcp]
+    Settings, Tls, ([c, Async, Random, Tcp] Client -> a) -> #some(a) | PostgresError
+  = { settings, tls, body ->
+    match borrow(settings, tls)
       | #some(client) ->
         def given = body(client)
 

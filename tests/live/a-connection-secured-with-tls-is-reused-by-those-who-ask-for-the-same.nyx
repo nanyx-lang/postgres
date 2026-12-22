@@ -1,0 +1,39 @@
+::install nanyx.postgres ./nanyx.postgres
+
+import nanyx.postgres/postgres as postgres & (PostgresError, Row, Tls)
+
+def settings = (
+  host = "localhost"
+  port = 5432
+  user = "postgres"
+  password = "postgres"
+  database = "postgres"
+)
+
+--| The server's process that answers the connection lent as `tls` says, and whether it is encrypted.
+def process: [Async, Random, Tcp] Tls -> list(Row) = { tls ->
+  def asked = postgres.withClientOver(settings, tls) { client ->
+    postgres.query(client, "SELECT pid, ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()", [])
+  }
+
+  match asked
+    | #some(#some(result)) -> result.rows
+    | _ -> []
+}
+
+def encrypted: list(Row) -> list(#some(postgres.Value) | #notFound) = { rows ->
+  rows \map { row -> postgres.get(row, "ssl") }
+}
+
+def plain = process(#off)
+def secured = process(#require(#unchecked))
+println(encrypted(plain))
+println(encrypted(secured))
+
+-- Each is lent again to those who ask for the same, and to no one else.
+println(process(#off) == plain)
+println(process(#require(#unchecked)) == secured)
+
+-- The server's certificate signs itself, so one who asks for it to be checked is refused, though a
+-- connection that wasn't checked is idle.
+println(process(#require(#system)))

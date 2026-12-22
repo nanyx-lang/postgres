@@ -1,0 +1,5 @@
+[#some(#bool(false))]
+[#some(#bool(true))]
+true
+true
+[]

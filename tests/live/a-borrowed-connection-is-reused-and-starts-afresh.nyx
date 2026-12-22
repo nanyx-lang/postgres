@@ -22,7 +22,7 @@ def one: [Async, Postgres] string -> Value = { sql ->
 
 --| The server's process that answers the connection lent next.
 def process: [Async, Random, Tcp] () -> #some(Value) | postgres.PostgresError = { _ ->
-  postgres.withClient(settings) { one("SELECT pg_backend_pid()") }
+  postgres.connect(settings) { one("SELECT pg_backend_pid()") }
 }
 
 def first = process()
@@ -31,7 +31,7 @@ println(process() == first)
 
 -- A transaction left open is rolled back, and a setting changed is undone.
 ignore(
-  postgres.withClient(settings) {
+  postgres.connect(settings) {
     ignore(postgres.script("DROP TABLE IF EXISTS nyx_left; CREATE TABLE nyx_left (n int)"))
     ignore(postgres.execute("SET statement_timeout = 1234", []))
     ignore(postgres.execute("BEGIN", []))
@@ -40,7 +40,7 @@ ignore(
 )
 
 ignore(
-  postgres.withClient(settings) {
+  postgres.connect(settings) {
     println(one("SELECT count(*) FROM nyx_left"))
     println(one("SHOW statement_timeout"))
     ignore(postgres.execute("DROP TABLE nyx_left", []))
@@ -52,7 +52,7 @@ println(process() == first)
 -- One left part way through an answer, here a COPY's, which this client doesn't support, isn't lent
 -- again.
 ignore(
-  postgres.withClient(settings) {
+  postgres.connect(settings) {
     println(postgres.script("COPY (SELECT 1) TO STDOUT") is #malformed(_))
   }
 )
@@ -63,7 +63,7 @@ println(process() == first)
 -- it is lent fails as it is used, as any connection can.
 def second = process()
 
-match postgres.connect(settings)
+match postgres.open(settings)
   | #some(client) ->
     match second
       | #some(#int(pid)) ->

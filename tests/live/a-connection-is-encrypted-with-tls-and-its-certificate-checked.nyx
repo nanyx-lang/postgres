@@ -12,7 +12,7 @@ def settings = (
 
 --| Whether the server says the connection `tls` asks for is encrypted.
 def encrypted: [Async, Console, Random, Tcp] Tls -> () = { tls ->
-  match postgres.connectWith(settings, tls)
+  match postgres.openWith(settings, tls)
     | #some(client) ->
       def asked = postgres.using(client) {
         postgres.query("SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()", [])

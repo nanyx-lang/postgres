@@ -57,21 +57,21 @@ def run: [Async, Console, Postgres] () -> () = {
   ignore(postgres.execute("DROP TABLE nyx_keys", []))
 }
 
-match postgres.connect(settings)
+match postgres.open(settings)
   | #some(client) ->
     postgres.using(client) { run() }
     postgres.close(client)
   | e -> println(describe(e))
 
 -- Signing in fails: a wrong password, a database that isn't there, and no server at all.
-match postgres.connect(settings with (password = "wrong"))
+match postgres.open(settings with (password = "wrong"))
   | #some(_) -> println("signed in with the wrong password")
   | e -> println(describe(e))
 
-match postgres.connect(settings with (database = "nyx_missing"))
+match postgres.open(settings with (database = "nyx_missing"))
   | #some(_) -> println("connected to a missing database")
   | e -> println(describe(e))
 
-match postgres.connect(settings with (port = 1))
+match postgres.open(settings with (port = 1))
   | #connectionFailed(_) -> println("connection failed")
   | other -> println(describe(other))

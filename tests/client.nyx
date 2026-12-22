@@ -32,11 +32,11 @@ def answer: string, list(Value) -> Answer = { sql, parameters ->
 --| Runs `body` on a client signed in to the fake, which it is given, and closes it after.
 def signedIn: [Async, Random] ([Async, Postgres] Client -> ()) -> () = { body ->
   fake.serve("secret", answer) {
-    match postgres.connect(settings)
+    match postgres.open(settings)
       | #some(client) ->
         postgres.using(client) { body(client) }
         postgres.close(client)
-      | e -> crash("connect gave {e}")
+      | e -> crash("open gave {e}")
   }
 }
 
@@ -52,12 +52,12 @@ def `a client signs in with SCRAM and knows the server's parameters` = {
 @test
 def `a wrong password is the server's error 28P01` = {
   fake.serve("secret", answer) {
-    match postgres.connect(settings with (password = "wrong"))
+    match postgres.open(settings with (password = "wrong"))
       | #serverError(error) ->
         assert(error.code == "28P01")
         assert(error.severity == "FATAL")
         assert(error.message == "password authentication failed")
-      | e -> crash("connect gave {e}")
+      | e -> crash("open gave {e}")
   }
 }
 
@@ -125,9 +125,9 @@ def `count reads the command tag's last number, or 0` = {
 def `a connection asks for TLS, and signs in whatever Tls says when the server agrees` = {
   fake.serve("secret", answer) {
     for [#off, #prefer, #require(#system), #require(#unchecked)] | tls ->
-      match postgres.connectWith(settings, tls)
+      match postgres.openWith(settings, tls)
         | #some(client) -> postgres.close(client)
-        | e -> crash("connectWith({tls}) gave {e}")
+        | e -> crash("openWith({tls}) gave {e}")
   }
 }
 
@@ -139,23 +139,23 @@ def answering: [c] Array(UInt8), ([c, Tcp] () -> a) -> a = { reply, body ->
 @test
 def `a server that refuses TLS is refused when TLS is required` = {
   answering(Array[78]) {
-    match postgres.connectWith(settings, #require(#system))
+    match postgres.openWith(settings, #require(#system))
       | #connectionFailed(why) -> assert(why == "the server doesn't accept TLS, which is required")
-      | e -> crash("connectWith gave {e}")
+      | e -> crash("openWith gave {e}")
   }
 }
 
 @test
 def `an SSL request answered with neither S nor N is malformed` = {
   answering(Array[88]) {
-    match postgres.connectWith(settings, #prefer)
+    match postgres.openWith(settings, #prefer)
       | #malformed(why) -> assert(why == "the server answered the SSL request with [88]")
-      | e -> crash("connectWith gave {e}")
+      | e -> crash("openWith gave {e}")
   }
 }
 
 @test
-def `withClient signs in once, and the next is lent the connection` = {
+def `connect signs in once, and the next is lent the connection` = {
   memory {
     -- Signing in draws the nonce's random bits, so they say whether it was done.
     mut drawn = 0
@@ -169,7 +169,7 @@ def `withClient signs in once, and the next is lent the connection` = {
 
     fake.serve("secret", answer) {
       def add = { _ ->
-        postgres.withClient(settings) { postgres.execute(insert, [#text("Ada")]) }
+        postgres.connect(settings) { postgres.execute(insert, [#text("Ada")]) }
       }
 
       assert(add() == #some(#some(1)))
@@ -182,13 +182,13 @@ def `withClient signs in once, and the next is lent the connection` = {
 }
 
 @test
-def `withClient doesn't lend a connection to one with another password` = {
+def `connect doesn't lend a connection to one with another password` = {
   fake.serve("secret", answer) {
-    assert(postgres.withClient(settings) { 1 } == #some(1))
+    assert(postgres.connect(settings) { 1 } == #some(1))
 
-    match postgres.withClient(settings with (password = "wrong")) { 2 }
+    match postgres.connect(settings with (password = "wrong")) { 2 }
       | #serverError(error) -> assert(error.code == "28P01")
-      | e -> crash("withClient gave {e}")
+      | e -> crash("connect gave {e}")
   }
 }
 
@@ -230,11 +230,11 @@ def `two databases at once are each reached through a context of their own` = {
   }
 
   def given = fake.serve("secret", only("person")) {
-    postgres.withClient(settings) {
+    postgres.connect(settings) {
       use People(addPersonTo = { name -> postgres.execute("person", [#text(name)]) })
 
       fake.serve("secret", only("order")) {
-        postgres.withClient(settings) {
+        postgres.connect(settings) {
           use Orders(addOrderTo = { name -> postgres.execute("order", [#text(name)]) })
           addBoth()
         }
@@ -246,7 +246,7 @@ def `two databases at once are each reached through a context of their own` = {
 }
 
 @test
-def `withClientOver doesn't lend a connection secured another way` = {
+def `connectWith doesn't lend a connection secured another way` = {
   memory {
     mut drawn = 0
 
@@ -261,7 +261,7 @@ def `withClientOver doesn't lend a connection secured another way` = {
       -- The bits signing in drew, none when a connection was lent that had signed in.
       def drawnBy = { tls ->
         def before = drawn
-        assert(postgres.withClientOver(settings, tls) { () } is #some(_))
+        assert(postgres.connectWith(settings, tls) { () } is #some(_))
         drawn - before
       }
 

@@ -21,7 +21,7 @@ A script names it in an `::install` line instead:
 
 ## Use
 
-Code that uses the database requires the `Postgres` context, and `withClient` provides it. A request handler under the
+Code that uses the database requires the `Postgres` context, and `connect` provides it. A request handler under the
 HTTP host that counts the people over an age:
 
 ```nanyx
@@ -46,7 +46,7 @@ def olderThan: [Async, Postgres] int -> #some(Result) | PostgresError = { age ->
 
 @entry
 def main: [Async, Random, Tcp] Request -> Response = { _ ->
-  match postgres.withClient(settings) { olderThan(40) }
+  match postgres.connect(settings) { olderThan(40) }
     | #some(#some(result)) -> Response.text(200, "{result.rows}")
     | #some(#serverError(e)) -> Response.text(500, "{e.code}: {e.message}")
     | _ -> Response.text(503, "PostgreSQL isn't answering")
@@ -61,28 +61,28 @@ def main: [Async, Random, Tcp] Request -> Response = { _ ->
   gives each one's result.
 - `get(row, "name")` gives a column of a row.
 
-`postgres.withClient(settings) { ... }` runs a function with `Postgres`, and gives what it gives as `#some`, or why there
+`postgres.connect(settings) { ... }` runs a function with `Postgres`, and gives what it gives as `#some`, or why there
 is no connection. Under the HTTP host the connection is kept from one request to the next, so only the first connects
 and signs in. Once the function is done, a transaction it left open is rolled back and the session's settings are
 undone. A request that crashes closes its connection. The host lends at most 10 connections at once to the same server,
 database and user, and a call that waits too long for one is `#timeout`, so do slow work that needs no database outside
 the function.
 
-`postgres.connect(settings)` opens a connection of its own and signs in, for a program that keeps one:
+`postgres.open(settings)` opens a connection of its own and signs in, for a program that keeps one:
 `postgres.using(client) { ... }` runs a function with `Postgres` over it, `parameter(client, "server_version")` gives what
 the server said about itself, and `close(client)` ends the session. It needs `Random` for SCRAM's nonce, and the console
 and HTTP hosts give it one.
 
 ### Two databases at once
 
-A `withClient` within another hides the outer one's `Postgres`. Give what each database holds a context of its own, so
+A `connect` within another hides the outer one's `Postgres`. Give what each database holds a context of its own, so
 that a function's type says which it uses:
 
 ```nanyx
 context Orders = (orderCount: [Async] int -> #some(int) | PostgresError)
 
 def withOrders: [c, Async, Random, Tcp] ([c, Orders] () -> a) -> #some(a) | PostgresError = { body ->
-  postgres.withClient(ordersSettings) {
+  postgres.connect(ordersSettings) {
     use Orders(
       orderCount = { person -> postgres.execute("SELECT id FROM orders WHERE person = $1", [#int(person)]) }
     ) in body()
@@ -92,8 +92,9 @@ def withOrders: [c, Async, Random, Tcp] ([c, Orders] () -> a) -> #some(a) | Post
 
 ### TLS
 
-`connect` encrypts the connection with TLS when the server offers it, as PostgreSQL's own clients do by default, but it
-doesn't check the server's certificate. `connectWith(settings, tls)` chooses, as PostgreSQL's `sslmode` does:
+`connect` and `open` encrypt the connection with TLS when the server offers it, as PostgreSQL's own clients do by
+default, but they don't check the server's certificate. `connectWith(settings, tls) { ... }` and `openWith(settings, tls)`
+choose, as PostgreSQL's `sslmode` does:
 
 | `tls`                       | `sslmode`     | Encrypted                        | Certificate checked                          |
 | --------------------------- | ------------- | -------------------------------- | -------------------------------------------- |
@@ -106,8 +107,7 @@ doesn't check the server's certificate. `connectWith(settings, tls)` chooses, as
 A managed database whose certificate a provider's own authority signs is `#require(#authority(pem))`, with the
 provider's certificate as PEM text. It needs compiler 0.89 or later, whose hosts provide TLS under `nanyx run`.
 
-`withClientOver(settings, tls) { ... }` is `withClient` with such a choice. A connection secured one way is
-never lent to a call that asks for another.
+A connection secured one way is never lent to a `connectWith` that asks for another.
 
 ### Values and errors
 
@@ -120,7 +120,7 @@ Each function gives its answer, or why there is none as a `PostgresError`: `#con
 couldn't be made or failed, `#serverError(e)` when PostgreSQL sent an error back, with its `severity`, SQLSTATE `code`
 (such as `23505` for a repeated unique key), `message`, `detail` and `hint`, `#unsupportedAuthentication` when the
 server asks to check the password in a way the client doesn't support, `#malformed` when what came back isn't the
-protocol, `#closed` when the server closed the connection, `#timeout` when `withClient` waited too long for one, and
+protocol, `#closed` when the server closed the connection, `#timeout` when `connect` waited too long for one, and
 `#cancelled` in a cancelled task. None of them crashes the program, and a connection goes on after a statement's error.
 After any other failure it is closed.
 
@@ -177,7 +177,7 @@ def remember: [Async, Console, Random, Tcp] () -> () = {
     database = "app"
   )
 
-  def found = postgres.withClient(settings) {
+  def found = postgres.connect(settings) {
     postgres.query("SELECT name FROM people WHERE id = $1", [#int(1)])
   }
 

@@ -88,7 +88,7 @@ def run: [Async, Console, Postgres] () -> () = {
     | e -> println(e)
 }
 
-match postgres.connect(settings)
+match postgres.open(settings)
   | #some(client) ->
     postgres.using(client) { run() }
     postgres.close(client)

@@ -7,13 +7,13 @@
   its answer, or why there is none as a [`PostgresError`]: an error PostgreSQL sends back is a
   [`ServerError`], with its SQLSTATE code, and nothing crashes the program.
 
-  [`withClient`] provides `Postgres`, and is what a request handler uses: it borrows a connection an
+  [`connect`] provides `Postgres`, and is what a request handler uses: it borrows a connection an
   earlier request signed in, when there is one, and gives it back once a function is done with it.
-  [`connect`] opens a connection of the program's own, which [`using`] provides `Postgres` from.
+  [`open`] opens a connection of the program's own, which [`using`] provides `Postgres` from.
 
   Either signs in with SCRAM-SHA-256, PostgreSQL's default, or a password sent as it is when the
   server asks for that, and encrypts the connection with TLS when the server offers it;
-  [`withClientOver`] and [`connectWith`] say whether TLS is required and how the server's certificate
+  [`connectWith`] and [`openWith`] say whether TLS is required and how the server's certificate
   is checked, as a [`Tls`].
 export module postgres
 
@@ -31,7 +31,7 @@ import (
   wire as wire & (Column, Message)
 )
 
---| A connection to a PostgreSQL server, signed in, which [`connect`] opens, [`using`] runs
+--| A connection to a PostgreSQL server, signed in, which [`open`] opens, [`using`] runs
   statements on and [`close`] closes.
   It also holds what the server said about itself as it started, such as its `server_version`.
 export type Client = private (
@@ -62,7 +62,7 @@ export type ServerError = (
   PostgreSQL sent an error back, the server asked to check the password in a way this client
   doesn't support (its name), what came back isn't the protocol or isn't what was asked for, the
   server closed the connection, the task it was waited on in was cancelled, or as many connections
-  as the host allows were in use for too long, which only [`withClient`] gives.
+  as the host allows were in use for too long, which only [`connect`] gives.
 export type PostgresError =
   | #connectionFailed(string)
   | #serverError(ServerError)
@@ -83,7 +83,7 @@ export type Row = list((string, Value))
   `INSERT 0 1`. A statement that gives no rows, such as an `UPDATE`, has no columns.
 export type Result = (columns: list(Column), rows: list(Row), command: string)
 
---| A database to run statements on: [`withClient`] and [`using`] provide it over a connection, and
+--| A database to run statements on: [`connect`] and [`using`] provide it over a connection, and
   a test can provide one of its own, with `use Postgres(...)`. [`query`], [`execute`] and [`script`]
   are how to call it.
 export context Postgres = (
@@ -314,17 +314,17 @@ def secured: [Async, Tcp] Connection, string, Tls -> ok | PostgresError = { conn
 }
 
 --| Opens a connection to the server `settings` name and signs in, such as
-  `connect((host = "localhost", port = 5432, user = "postgres", password = "secret", database = "postgres"))`.
+  `open((host = "localhost", port = 5432, user = "postgres", password = "secret", database = "postgres"))`.
   It encrypts the connection with TLS when the server offers it, as PostgreSQL's own clients do by
-  default, without checking the server's certificate: [`connectWith`] chooses otherwise.
-export def connect: [Async, Random, Tcp] Settings -> #some(Client) | PostgresError = { settings ->
-  connectWith(settings, #prefer)
+  default, without checking the server's certificate: [`openWith`] chooses otherwise.
+export def open: [Async, Random, Tcp] Settings -> #some(Client) | PostgresError = { settings ->
+  openWith(settings, #prefer)
 }
 
 --| Opens a connection to the server `settings` name, secured with TLS as `tls` says, and signs in,
-  such as `connectWith(settings, #require(#system))` for a server whose certificate an authority
+  such as `openWith(settings, #require(#system))` for a server whose certificate an authority
   the system trusts signed.
-export def connectWith
+export def openWith
   : [Async, Random, Tcp] Settings, Tls -> #some(Client) | PostgresError
   = { settings, tls ->
     match tcp.connect(settings.host, settings.port)
@@ -561,18 +561,18 @@ export def using: [c, Tcp] Client, ([c, Postgres] () -> a) -> a = { client, body
   outside `body`: the host lends only so many connections at once, and a call within `body` takes
   another.
 
-  The connection is encrypted when the server offers TLS, as [`connect`]'s is; [`withClientOver`]
+  The connection is encrypted when the server offers TLS, as [`open`]'s is; [`connectWith`]
   chooses otherwise.
-export def withClient
+export def connect
   : [c, Async, Random, Tcp] Settings, ([c, Postgres] () -> a) -> #some(a) | PostgresError
   = { settings, body ->
-    withClientOver(settings, #prefer, body)
+    connectWith(settings, #prefer, body)
   }
 
---| Runs `body` with `Postgres`, as [`withClient`] does, over a connection secured with TLS as `tls`
-  says, as [`connectWith`]'s is. A connection secured one way isn't used for a call that asks for
+--| Runs `body` with `Postgres`, as [`connect`] does, over a connection secured with TLS as `tls`
+  says, as [`openWith`]'s is. A connection secured one way isn't used for a call that asks for
   another.
-export def withClientOver
+export def connectWith
   : [c, Async, Random, Tcp] Settings, Tls, ([c, Postgres] () -> a) -> #some(a) | PostgresError
   = { settings, tls, body ->
     match borrow(settings, tls)

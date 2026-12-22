@@ -12,7 +12,7 @@ def settings = (
 
 --| The server's process that answers the connection lent as `tls` says, and whether it is encrypted.
 def process: [Async, Random, Tcp] Tls -> list(Row) = { tls ->
-  def asked = postgres.withClientOver(settings, tls) {
+  def asked = postgres.connectWith(settings, tls) {
     postgres.query("SELECT pid, ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()", [])
   }
 

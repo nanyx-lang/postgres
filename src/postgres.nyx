@@ -6,8 +6,9 @@
   `$1`, `$2` and so on, and gives its rows; [`execute`] runs one and gives how many rows it changed;
   [`script`] runs several statements, with no parameters, such as a schema. Each gives its answer,
   or why there is none as a [`PostgresError`]: an error PostgreSQL sends back is a [`ServerError`],
-  with its SQLSTATE code, and nothing crashes the program. The connection isn't encrypted: TLS
-  isn't supported yet.
+  with its SQLSTATE code, and nothing crashes the program. [`connect`] encrypts the connection
+  with TLS when the server offers it; [`connectWith`] says whether TLS is required and how the
+  server's certificate is checked, as a [`Tls`].
 export module postgres
 
 export value (Value)
@@ -17,7 +18,7 @@ import (
   nanyx/async as (Async)
   nanyx/collections
   nanyx/random as random & (Random)
-  nanyx/tcp as tcp & (Connection, Tcp)
+  nanyx/tcp as tcp & (Connection, Tcp, Trust)
   scram as scram
   value as value & (Value)
   wire as wire & (Column, Message)
@@ -248,22 +249,77 @@ def started
     }
   }
 
+--| Whether a connection is encrypted with TLS, as PostgreSQL's `sslmode` says: `#off`, never, as
+  `disable`; `#prefer`, when the server offers it, without checking its certificate, as `prefer`;
+  or `#require(trust)`, always, refusing a server that doesn't offer it and checking its
+  certificate as `trust` says: `#require(#system)` against the authorities the system trusts, as
+  `verify-full`, `#require(#authority(pem))` against those in `pem`, such as a cloud provider's,
+  and `#require(#unchecked)` not at all, as `require`.
+export type Tls =
+  | #off
+  | #prefer
+  | #require(Trust)
+
+--| Asks the server on `connection`, named `host`, to secure it with TLS, as `tls` says, and gives
+  `#some(())` once it is secured, or once the server has said no to a `#prefer`.
+def secured: [Async, Tcp] Connection, string, Tls -> ok | PostgresError = { connection, host, tls ->
+  def secure = { trust ->
+    match tcp.secure(connection, host, trust)
+      | ok -> ok
+      | e -> fromTcp(e)
+  }
+
+  if tls is #off
+    then ok
+    else proc {
+      try send(readerOf(connection), wire.sslRequest)
+
+      -- One byte, and no more: what follows it must come through TLS.
+      def answer = match tcp.read(connection, 1)
+        | #some(bytes) -> bytes \array.toList \map(UInt8.toInt)
+        | e -> try fromTcp(e)
+
+      match (answer, tls)
+        | ([83], #require(trust)) -> try secure(trust)
+        | ([83], _) -> try secure(#unchecked)
+        | ([78], #require(_)) -> try #connectionFailed(
+          "the server doesn't accept TLS, which is required"
+        )
+        | ([78], _) -> ()
+        | ([], _) -> try #closed
+        | (other, _) -> try #malformed("the server answered the SSL request with {other}")
+
+      return ()
+    }
+}
+
 --| Opens a connection to the server `settings` name and signs in, such as
   `connect((host = "localhost", port = 5432, user = "postgres", password = "secret", database = "postgres"))`.
+  It encrypts the connection with TLS when the server offers it, as PostgreSQL's own clients do by
+  default, without checking the server's certificate: [`connectWith`] chooses otherwise.
 export def connect: [Async, Random, Tcp] Settings -> #some(Client) | PostgresError = { settings ->
-  match tcp.connect(settings.host, settings.port)
-    | #some(connection) ->
-      def reader = readerOf(connection)
-
-      def signedIn = proc {
-        try send(reader, wire.startup(settings.user, settings.database))
-        return try started(reader, settings, [])
-      }
-
-      if not (signedIn is #some(_)) then tcp.close(connection)
-      signedIn
-    | e -> fromTcp(e)
+  connectWith(settings, #prefer)
 }
+
+--| Opens a connection to the server `settings` name, secured with TLS as `tls` says, and signs in,
+  such as `connectWith(settings, #require(#system))` for a server whose certificate an authority
+  the system trusts signed.
+export def connectWith
+  : [Async, Random, Tcp] Settings, Tls -> #some(Client) | PostgresError
+  = { settings, tls ->
+    match tcp.connect(settings.host, settings.port)
+      | #some(connection) ->
+        def signedIn = proc {
+          try secured(connection, settings.host, tls)
+          def reader = readerOf(connection)
+          try send(reader, wire.startup(settings.user, settings.database))
+          return try started(reader, settings, [])
+        }
+
+        if not (signedIn is #some(_)) then tcp.close(connection)
+        signedIn
+      | e -> fromTcp(e)
+  }
 
 --| Ends the session and closes the connection.
 export def close: [Async, Tcp] Client -> () = { client ->

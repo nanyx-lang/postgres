@@ -57,6 +57,11 @@ def `a startup message is read as a server reads it` = {
   assert(wire.parseClient(wire.startup("ada", "app"), 0, true) == #message(startup, 84))
 }
 
+@test
+def `an SSL request is read as a server reads it` = {
+  assert(wire.parseClient(wire.sslRequest, 0, true) == #message(#sslRequest, 8))
+}
+
 def readClient
   : Array(UInt8), int, list(wire.ClientMessage) -> list(wire.ClientMessage)
   = { bytes, at, done ->

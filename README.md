@@ -16,7 +16,7 @@ nanyx install nanyx.postgres
 A script names it in an `::install` line instead:
 
 ```nanyx
-::install nanyx.postgres 0.1.1
+::install nanyx.postgres 0.2.0
 ```
 
 ## Use
@@ -24,7 +24,7 @@ A script names it in an `::install` line instead:
 A request handler under the HTTP host that counts the people over an age:
 
 ```nanyx
-::install nanyx.postgres 0.1.1
+::install nanyx.postgres 0.2.0
 ::host nanyx.http.host
 
 module main
@@ -62,6 +62,20 @@ def main: [Async, Random, Tcp] Request -> Response = { _ ->
 `postgres.connect(settings)` opens a connection and signs in. It needs `Random` for SCRAM's nonce, and the console and
 HTTP hosts give it one.
 
+`connect` encrypts the connection with TLS when the server offers it, as PostgreSQL's own clients do by default, but it
+doesn't check the server's certificate. `connectWith(settings, tls)` chooses, as PostgreSQL's `sslmode` does:
+
+| `tls`                       | `sslmode`     | Encrypted                        | Certificate checked                          |
+| --------------------------- | ------------- | -------------------------------- | -------------------------------------------- |
+| `#off`                      | `disable`     | never                            | no                                           |
+| `#prefer`                   | `prefer`      | when the server offers it        | no                                           |
+| `#require(#unchecked)`      | `require`     | always, or the connection fails  | no                                           |
+| `#require(#system)`         | `verify-full` | always                           | against the authorities the system trusts    |
+| `#require(#authority(pem))` | `verify-full` | always                           | against the certificates in `pem` only       |
+
+A managed database whose certificate a provider's own authority signs is `#require(#authority(pem))`, with the
+provider's certificate as PEM text. It needs compiler 0.89 or later, whose hosts provide TLS under `nanyx run`.
+
 - `query(client, sql, parameters)` runs one statement, with its `$1`, `$2` and so on given as `Value`s, and gives a
   `Result`: its `columns`, its `rows` and its `command` tag. A parameter is sent apart from the statement, so it needs no
   quoting and can't change what the statement does.
@@ -86,8 +100,7 @@ the program, and a connection goes on after a statement's error.
 
 ### What isn't supported yet
 
-- **TLS.** The connection isn't encrypted, as no host gives `Tcp` TLS yet. Use it on a network you trust, such as
-  `localhost`, a container network or a private one, with the server's `sslmode` not requiring TLS.
+- **Client certificates.** A server that asks the client for a certificate of its own (`clientcert`) refuses it.
 - **MD5 passwords.** A server that checks passwords with `md5`, which PostgreSQL has deprecated, is
   `#unsupportedAuthentication("md5")`. SCRAM-SHA-256, a password sent as it is, and `trust` work.
 - **Passwords that need SASLprep.** A password is used as its UTF-8 bytes, which is what SCRAM asks for an ASCII one.
@@ -99,11 +112,12 @@ the program, and a connection goes on after a statement's error.
 
 `nanyx.postgres/fake` is a PostgreSQL in memory: `fake.serve(password, answer, body)` runs `body` under a `Tcp` whose
 every connection it answers. It signs in a user with SCRAM-SHA-256 when the password is right, and answers each
-statement with what `answer` gives for its text and parameters: rows, a command tag or an error. It knows no SQL, so
+statement with what `answer` gives for its text and parameters: rows, a command tag or an error. It agrees when a
+client asks for TLS, which encrypts nothing in memory. It knows no SQL, so
 code that uses the client is tested with no PostgreSQL running and no network:
 
 ```nanyx
-::install nanyx.postgres 0.1.1
+::install nanyx.postgres 0.2.0
 
 import (
   nanyx.postgres/fake as fake & (Answer)
@@ -150,7 +164,8 @@ has no network, so the tests that need a real PostgreSQL are scripts, in `tests/
 
 ```bash
 docker run --rm -d -p 5432:5432 --name nyx-postgres -e POSTGRES_PASSWORD=postgres \
-  -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 postgres:17
+  -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 postgres:17 -c ssl=on \
+  -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
 tests/run.sh
 docker stop nyx-postgres
 ```

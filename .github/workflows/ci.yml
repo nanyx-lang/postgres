@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   test:
-    name: Build and test with compiler 0.88.0
+    name: Build and test with compiler 0.89.0
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,7 +21,7 @@ jobs:
       - name: Download the compiler
         env:
           GH_TOKEN: ${{ github.token }}
-          NANYX_VERSION: 0.88.0
+          NANYX_VERSION: 0.89.0
         run: |
           mkdir -p "$RUNNER_TEMP/nanyx"
           gh release download "compiler/$NANYX_VERSION" --repo nanyx-lang/nanyx \
@@ -41,11 +41,14 @@ jobs:
         run: nanyx test .
 
       # The live tests run against a real PostgreSQL, the version the README says the package is tested with. A
-      # connection from the host is checked with SCRAM-SHA-256, which the image trusts unless told otherwise.
+      # connection from the host is checked with SCRAM-SHA-256, which the image trusts unless told otherwise, and may be
+      # encrypted with TLS, with the image's own certificate, which signs itself.
       - name: Start PostgreSQL
         run: |
           docker run -d --name postgres -p 5432:5432 -e POSTGRES_PASSWORD=postgres \
-            -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 postgres:17
+            -e POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 postgres:17 \
+            -c ssl=on -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem \
+            -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
           for i in $(seq 1 30); do
             if docker exec postgres pg_isready -h 127.0.0.1 -U postgres; then exit 0; fi
             sleep 1
@@ -75,7 +78,7 @@ jobs:
       - name: Download the compiler
         env:
           GH_TOKEN: ${{ github.token }}
-          NANYX_VERSION: 0.88.0
+          NANYX_VERSION: 0.89.0
         run: |
           mkdir -p "$RUNNER_TEMP/nanyx"
           gh release download "compiler/$NANYX_VERSION" --repo nanyx-lang/nanyx \

@@ -285,15 +285,15 @@ def secured: [Async, Tcp] Connection, string, Tls -> ok | PostgresError = { conn
         | #some(bytes) -> bytes \array.toList \map(UInt8.toInt)
         | e -> try fromTcp(e)
 
-      match (answer, tls)
-        | ([83], #require(trust)) -> try secure(trust)
-        | ([83], _) -> try secure(#unchecked)
-        | ([78], #require(_)) -> try #connectionFailed(
+      match answer, tls
+        | [83], #require(trust) -> try secure(trust)
+        | [83], _ -> try secure(#unchecked)
+        | [78], #require(_) -> try #connectionFailed(
           "the server doesn't accept TLS, which is required"
         )
-        | ([78], _) -> ()
-        | ([], _) -> try #closed
-        | (other, _) -> try #malformed("the server answered the SSL request with {other}")
+        | [78], _ -> ()
+        | [], _ -> try #closed
+        | other, _ -> try #malformed("the server answered the SSL request with {other}")
 
       return ()
     }

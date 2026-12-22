@@ -138,12 +138,12 @@ def parametersOf: list(int), list(#some(Array(UInt8)) | #null) -> list(Value) = 
 def reply
   : [c] string, ([c] string, list(Value) -> Answer), State, ClientMessage -> (list(Message), State)
   = { password, answer, state, message ->
-    match (state.phase, message)
-      | (#startup, #startup(_)) -> (
+    match state.phase, message
+      | #startup, #startup(_) -> (
         [#authentication(#sasl(["SCRAM-SHA-256"]))]
         state with (phase = #scramFirst)
       )
-      | (#scramFirst, #password(bytes)) ->
+      | #scramFirst, #password(bytes) ->
         def clientFirst = saslData(bytes)
 
         match clientFirst \string.splitOnce(on = ",r=")
@@ -155,7 +155,7 @@ def reply
               state with (phase = #scramFinal(clientFirst, serverFirst))
             )
           | #notFound -> ([errorOf("FATAL", "08P01", "malformed SCRAM message")], state)
-      | (#scramFinal(clientFirst, serverFirst), #password(bytes)) ->
+      | #scramFinal(clientFirst, serverFirst), #password(bytes) ->
         match scram.check(password, salt, iterations, clientFirst, serverFirst, textOf(bytes))
           | #some(final) ->
             (
@@ -164,32 +164,32 @@ def reply
             )
           | #refused -> ([errorOf("FATAL", "28P01", "password authentication failed")], state)
       -- What a connection given back is sent, which is no statement of the test's.
-      | (#ready, #query("ROLLBACK")) -> ([#commandComplete("ROLLBACK"), #readyForQuery("I")], state)
-      | (#ready, #query("DISCARD ALL")) -> (
+      | #ready, #query("ROLLBACK") -> ([#commandComplete("ROLLBACK"), #readyForQuery("I")], state)
+      | #ready, #query("DISCARD ALL") -> (
         [#commandComplete("DISCARD ALL"), #readyForQuery("I")]
         state
       )
-      | (#ready, #query(sql)) -> ([...executedAll(answer(sql, [])), #readyForQuery("I")], state)
-      | (#ready, #parse(sql, types)) ->
+      | #ready, #query(sql) -> ([...executedAll(answer(sql, [])), #readyForQuery("I")], state)
+      | #ready, #parse(sql, types) ->
         if state.failed
           then ([], state)
           else ([#parseComplete], state with (sql = sql, types = types))
-      | (#ready, #bind(bound)) ->
+      | #ready, #bind(bound) ->
         if state.failed
           then ([], state)
           else ([#bindComplete], state with (parameters = parametersOf(state.types, bound)))
-      | (#ready, #describe) ->
+      | #ready, #describe ->
         if state.failed then ([], state) else
           def got = answer(state.sql, state.parameters)
 
           (described(got), state with (answer = #some(got), failed = got is #error(_, _)))
-      | (#ready, #execute) ->
+      | #ready, #execute ->
         if state.failed then ([], state) else
           def got = state.answer ?? answer(state.sql, state.parameters)
 
           (executed(got), state with (answer = #none))
-      | (#ready, #sync) -> ([#readyForQuery("I")], state with (answer = #none, failed = false))
-      | (_, #terminate) -> ([], state)
+      | #ready, #sync -> ([#readyForQuery("I")], state with (answer = #none, failed = false))
+      | _, #terminate -> ([], state)
       | _ -> ([errorOf("FATAL", "08P01", "unexpected message")], state)
   }
 

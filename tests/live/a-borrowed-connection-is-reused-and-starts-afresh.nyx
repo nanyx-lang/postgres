@@ -1,0 +1,79 @@
+::install nanyx.postgres ./nanyx.postgres
+
+import nanyx.postgres/postgres as postgres & (Client, Value)
+
+def settings = (
+  host = "localhost"
+  port = 5432
+  user = "postgres"
+  password = "postgres"
+  database = "postgres"
+)
+
+--| The value in the first row of what `sql` gives, or `#null`.
+def one: [Async, Tcp] Client, string -> Value = { client, sql ->
+  match postgres.query(client, sql, [])
+    | #some(result) ->
+      match result.rows
+        | [[(_, v), ...], ...] -> v
+        | _ -> #null
+    | _ -> #null
+}
+
+--| The server's process that answers the connection lent next.
+def process: [Async, Random, Tcp] () -> #some(Value) | postgres.PostgresError = { _ ->
+  postgres.withClient(settings) { client -> one(client, "SELECT pg_backend_pid()") }
+}
+
+def first = process()
+println(first is #some(#int(_)))
+println(process() == first)
+
+-- A transaction left open is rolled back, and a setting changed is undone.
+ignore(
+  postgres.withClient(settings) { client ->
+    ignore(postgres.script(client, "DROP TABLE IF EXISTS nyx_left; CREATE TABLE nyx_left (n int)"))
+    ignore(postgres.execute(client, "SET statement_timeout = 1234", []))
+    ignore(postgres.execute(client, "BEGIN", []))
+    println(postgres.execute(client, "INSERT INTO nyx_left VALUES (1)", []))
+  }
+)
+
+ignore(
+  postgres.withClient(settings) { client ->
+    println(one(client, "SELECT count(*) FROM nyx_left"))
+    println(one(client, "SHOW statement_timeout"))
+    println(postgres.parameter(client, "client_encoding"))
+    ignore(postgres.execute(client, "DROP TABLE nyx_left", []))
+  }
+)
+
+println(process() == first)
+
+-- One left part way through an answer, here a COPY's, which this client doesn't support, isn't lent
+-- again.
+ignore(
+  postgres.withClient(settings) { client ->
+    println(postgres.script(client, "COPY (SELECT 1) TO STDOUT") is #malformed(_))
+  }
+)
+
+println(process() == first)
+
+-- Nor is one the server has ended.
+def second = process()
+
+match postgres.connect(settings)
+  | #some(client) ->
+    match second
+      | #some(#int(pid)) ->
+        println(
+          postgres.query(client, "SELECT pg_terminate_backend($1::int)", [#int(pid)]) is #some(_)
+        )
+      | other -> println(other)
+
+    postgres.close(client)
+  | e -> println(e)
+
+println(process() is #some(#int(_)))
+println(process() == second)

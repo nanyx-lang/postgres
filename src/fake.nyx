@@ -162,6 +162,12 @@ def reply
               state with (phase = #ready)
             )
           | #refused -> ([errorOf("FATAL", "28P01", "password authentication failed")], state)
+      -- What a connection given back is sent, which is no statement of the test's.
+      | (#ready, #query("ROLLBACK")) -> ([#commandComplete("ROLLBACK"), #readyForQuery("I")], state)
+      | (#ready, #query("DISCARD ALL")) -> (
+        [#commandComplete("DISCARD ALL"), #readyForQuery("I")]
+        state
+      )
       | (#ready, #query(sql)) -> ([...executedAll(answer(sql, [])), #readyForQuery("I")], state)
       | (#ready, #parse(sql, types)) ->
         if state.failed

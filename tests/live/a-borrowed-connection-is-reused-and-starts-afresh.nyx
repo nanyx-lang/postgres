@@ -60,7 +60,8 @@ ignore(
 
 println(process() == first)
 
--- Nor is one the server has ended.
+-- Nor is one the server has ended. The timeout has the server wait until it has: one that ends just as
+-- it is lent fails as it is used, as any connection can.
 def second = process()
 
 match postgres.connect(settings)
@@ -68,7 +69,11 @@ match postgres.connect(settings)
     match second
       | #some(#int(pid)) ->
         println(
-          postgres.query(client, "SELECT pg_terminate_backend($1::int)", [#int(pid)]) is #some(_)
+          postgres.query(
+            client
+            "SELECT pg_terminate_backend($1::int, 5000)"
+            [#int(pid)]
+          ) is #some(_)
         )
       | other -> println(other)
 

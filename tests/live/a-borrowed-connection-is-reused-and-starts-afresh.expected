@@ -3,7 +3,6 @@ true
 #some(1)
 #int(0)
 #text(0)
-#some(UTF8)
 true
 true
 false

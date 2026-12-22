@@ -120,3 +120,55 @@ def `count reads the command tag's last number, or 0` = {
   assert(postgres.count(result("INSERT 0 5")) == 5)
   assert(postgres.count(result("CREATE TABLE")) == 0)
 }
+
+@test
+def `withClient signs in once, and the next is lent the connection with its parameters` = {
+  memory {
+    -- Signing in draws the nonce's random bits, so they say whether it was done.
+    mut drawn = 0
+
+    use Random(
+      bits = { _ ->
+        drawn := drawn + 1
+        drawn
+      }
+    )
+
+    fake.serve("secret", answer) {
+      def version = { _ ->
+        postgres.withClient(settings) { client ->
+          assert(postgres.execute(client, insert, [#text("Ada")]) == #some(1))
+          postgres.parameter(client, "server_version")
+        }
+      }
+
+      assert(version() == #some(#some("17.0 (nanyx.postgres fake)")))
+      def once = drawn
+      assert(once > 0)
+      assert(version() == #some(#some("17.0 (nanyx.postgres fake)")))
+      assert(drawn == once)
+    }
+  }
+}
+
+@test
+def `withClient doesn't lend a connection to one with another password` = {
+  fake.serve("secret", answer) {
+    assert(postgres.withClient(settings) { _ -> 1 } == #some(1))
+
+    match postgres.withClient(settings with (password = "wrong")) { _ -> 2 }
+      | #serverError(error) -> assert(error.code == "28P01")
+      | e -> crash("withClient gave {e}")
+  }
+}
+
+@test
+def `a client kept after withClient is done can't be used` = {
+  fake.serve("secret", answer) {
+    match postgres.withClient(settings) { client -> client }
+      | #some(client) ->
+        postgres.close(client)
+        assert(postgres.execute(client, insert, [#text("Ada")]) is #connectionFailed(_))
+      | e -> crash("withClient gave {e}")
+  }
+}

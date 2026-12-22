@@ -41,26 +41,26 @@ def settings = (
 
 @entry
 def main: [Async, Random, Tcp] Request -> Response = { _ ->
-  match postgres.connect(settings)
-    | #some(client) ->
-      def answer = postgres.query(
-        client
-        "SELECT count(*) AS n FROM people WHERE age > $1"
-        [#int(40)]
-      )
+  def answer = postgres.withClient(settings) { client ->
+    postgres.query(client, "SELECT count(*) AS n FROM people WHERE age > $1", [#int(40)])
+  }
 
-      postgres.close(client)
-
-      match answer
-        | #some(result) -> Response.text(200, "{result.rows}")
-        | #serverError(e) -> Response.text(500, "{e.code}: {e.message}")
-        | _ -> Response.text(503, "PostgreSQL isn't answering")
-    | _ -> Response.text(503, "PostgreSQL isn't running")
+  match answer
+    | #some(#some(result)) -> Response.text(200, "{result.rows}")
+    | #some(#serverError(e)) -> Response.text(500, "{e.code}: {e.message}")
+    | _ -> Response.text(503, "PostgreSQL isn't answering")
 }
 ```
 
-`postgres.connect(settings)` opens a connection and signs in. It needs `Random` for SCRAM's nonce, and the console and
-HTTP hosts give it one.
+`postgres.withClient(settings) { client -> ... }` runs a function with a client that is signed in, and gives what it
+gives as `#some`, or why there is no client. Under the HTTP host the connection is kept from one request to the next, so
+only the first connects and signs in. Once the function is done, a transaction it left open is rolled back and the
+session's settings are undone. A request that crashes closes its connection. The host lends at most 10 connections at
+once to the same server, database and user, and a call that waits too long for one is `#timeout`, so do slow work that
+needs no database outside the function.
+
+`postgres.connect(settings)` opens a connection of its own and signs in, for a program that keeps one. It needs `Random`
+for SCRAM's nonce, and the console and HTTP hosts give it one.
 
 - `query(client, sql, parameters)` runs one statement, with its `$1`, `$2` and so on given as `Value`s, and gives a
   `Result`: its `columns`, its `rows` and its `command` tag. A parameter is sent apart from the statement, so it needs no
@@ -81,8 +81,9 @@ Each function gives its answer, or why there is none as a `PostgresError`: `#con
 couldn't be made or failed, `#serverError(e)` when PostgreSQL sent an error back, with its `severity`, SQLSTATE `code`
 (such as `23505` for a repeated unique key), `message`, `detail` and `hint`, `#unsupportedAuthentication` when the
 server asks to check the password in a way the client doesn't support, `#malformed` when what came back isn't the
-protocol, `#closed` when the server closed the connection, and `#cancelled` in a cancelled task. None of them crashes
-the program, and a connection goes on after a statement's error.
+protocol, `#closed` when the server closed the connection, `#timeout` when `withClient` waited too long for one, and
+`#cancelled` in a cancelled task. None of them crashes the program, and a connection goes on after a statement's error.
+After any other failure it is closed.
 
 ### What isn't supported yet
 
@@ -91,8 +92,6 @@ the program, and a connection goes on after a statement's error.
 - **MD5 passwords.** A server that checks passwords with `md5`, which PostgreSQL has deprecated, is
   `#unsupportedAuthentication("md5")`. SCRAM-SHA-256, a password sent as it is, and `trust` work.
 - **Passwords that need SASLprep.** A password is used as its UTF-8 bytes, which is what SCRAM asks for an ASCII one.
-- **A connection that outlives a request.** Under the HTTP host each request connects and signs in again, which takes
-  tens of milliseconds, most of it SCRAM's 4,096 rounds of PBKDF2.
 - `COPY`, `LISTEN`/`NOTIFY`, cancelling a running statement, and values in PostgreSQL's binary format.
 
 ## Testing without PostgreSQL

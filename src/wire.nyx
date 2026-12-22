@@ -113,6 +113,10 @@ export def startup: string, string -> Array(UInt8) = { user, database ->
   )
 }
 
+--| The SSL request, which asks the server, before the startup message, whether it will secure the
+  connection with TLS: it answers with one byte, `S` for yes and `N` for no.
+export def sslRequest: Array(UInt8) = counted(int32(80877103))
+
 --| The password message, which sends `password` as it is, for the cleartext and MD5 methods.
 export def password: string -> Array(UInt8) = { text ->
   message("p", [cstring(text)])
@@ -367,11 +371,12 @@ export def parse: Array(UInt8), int -> Parsed = { bytes, start ->
 
 -- The server's side
 
---| A message a client sends: the startup message's parameters, a password or SASL message's bytes,
+--| A message a client sends: the startup message's parameters, the SSL request, a password or SASL message's bytes,
   a simple query, an extended query's parse of a statement, with its parameters' types, and bind
   of its parameters, a describe, an execute, a sync or a terminate.
 export type ClientMessage =
   | #startup(list((string, string)))
+  | #sslRequest
   | #password(Array(UInt8))
   | #query(string)
   | #parse(string, list(int))
@@ -414,7 +419,8 @@ def clientMessageOf: string, Body -> #some(ClientMessage) | #malformed(string) =
 }
 
 --| The client's message at `start` in `bytes`, and where the next one starts, or `#incomplete`.
-  The first message a client sends, `first`, is its startup message, which has no type byte.
+  The first message a client sends, `first`, is its startup message or its SSL request, which have
+  no type byte.
 export def parseClient: Array(UInt8), int, bool -> ParsedClient = { bytes, start, first ->
   def header = if first then 4 else 5
   def length = int32At(bytes, start + header - 4)
@@ -424,6 +430,7 @@ export def parseClient: Array(UInt8), int, bool -> ParsedClient = { bytes, start
     if
       | bytes \length < start + header or bytes \length < end -> #incomplete
       | length < 4 -> #malformed("a message's length is {length}")
+      | first and int32At(bytes, start + 4) == 80877103 -> #some(#sslRequest)
       | first ->
         cstringsOf(Body(bytes = bytes, at = start + 8, end = end), [])
           \mapSome { texts -> #startup(

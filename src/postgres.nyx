@@ -6,8 +6,12 @@
   `$1`, `$2` and so on, and gives its rows; [`execute`] runs one and gives how many rows it changed;
   [`script`] runs several statements, with no parameters, such as a schema. Each gives its answer,
   or why there is none as a [`PostgresError`]: an error PostgreSQL sends back is a [`ServerError`],
-  with its SQLSTATE code, and nothing crashes the program. The connection isn't encrypted: TLS
-  isn't supported yet.
+  with its SQLSTATE code, and nothing crashes the program. [`connect`] encrypts the connection
+  with TLS when the server offers it; [`connectWith`] says whether TLS is required and how the
+  server's certificate is checked, as a [`Tls`].
+
+  [`withClient`] is what a request handler uses: it borrows a connection an earlier request signed
+  in, when there is one, and gives it back once a function is done with it.
 export module postgres
 
 export value (Value)
@@ -17,7 +21,8 @@ import (
   nanyx/async as (Async)
   nanyx/collections
   nanyx/random as random & (Random)
-  nanyx/tcp as tcp & (Connection, Tcp)
+  nanyx/tcp as tcp & (Connection, Tcp, Trust)
+  hash as hash
   scram as scram
   value as value & (Value)
   wire as wire & (Column, Message)
@@ -52,7 +57,8 @@ export type ServerError = (
 --| Why there is no answer: the connection couldn't be made or failed (with what the system said),
   PostgreSQL sent an error back, the server asked to check the password in a way this client
   doesn't support (its name), what came back isn't the protocol or isn't what was asked for, the
-  server closed the connection, or the task it was waited on in was cancelled.
+  server closed the connection, the task it was waited on in was cancelled, or as many connections
+  as the host allows were in use for too long, which only [`withClient`] gives.
 export type PostgresError =
   | #connectionFailed(string)
   | #serverError(ServerError)
@@ -60,6 +66,7 @@ export type PostgresError =
   | #malformed(string)
   | #closed
   | #cancelled
+  | #timeout
 
 --| Where a server is and who signs in to it: the host and port, such as `"localhost"` and `5432`,
   the user and their password, and the database.
@@ -248,28 +255,220 @@ def started
     }
   }
 
+--| Whether a connection is encrypted with TLS, as PostgreSQL's `sslmode` says: `#off`, never, as
+  `disable`; `#prefer`, when the server offers it, without checking its certificate, as `prefer`;
+  or `#require(trust)`, always, refusing a server that doesn't offer it and checking its
+  certificate as `trust` says: `#require(#system)` against the authorities the system trusts, as
+  `verify-full`, `#require(#authority(pem))` against those in `pem`, such as a cloud provider's,
+  and `#require(#unchecked)` not at all, as `require`.
+export type Tls =
+  | #off
+  | #prefer
+  | #require(Trust)
+
+--| Asks the server on `connection`, named `host`, to secure it with TLS, as `tls` says, and gives
+  `#some(())` once it is secured, or once the server has said no to a `#prefer`.
+def secured: [Async, Tcp] Connection, string, Tls -> ok | PostgresError = { connection, host, tls ->
+  def secure = { trust ->
+    match tcp.secure(connection, host, trust)
+      | ok -> ok
+      | e -> fromTcp(e)
+  }
+
+  if tls is #off
+    then ok
+    else proc {
+      try send(readerOf(connection), wire.sslRequest)
+
+      -- One byte, and no more: what follows it must come through TLS.
+      def answer = match tcp.read(connection, 1)
+        | #some(bytes) -> bytes \array.toList \map(UInt8.toInt)
+        | e -> try fromTcp(e)
+
+      match answer, tls
+        | [83], #require(trust) -> try secure(trust)
+        | [83], _ -> try secure(#unchecked)
+        | [78], #require(_) -> try #connectionFailed(
+          "the server doesn't accept TLS, which is required"
+        )
+        | [78], _ -> ()
+        | [], _ -> try #closed
+        | other, _ -> try #malformed("the server answered the SSL request with {other}")
+
+      return ()
+    }
+}
+
 --| Opens a connection to the server `settings` name and signs in, such as
   `connect((host = "localhost", port = 5432, user = "postgres", password = "secret", database = "postgres"))`.
+  It encrypts the connection with TLS when the server offers it, as PostgreSQL's own clients do by
+  default, without checking the server's certificate: [`connectWith`] chooses otherwise.
 export def connect: [Async, Random, Tcp] Settings -> #some(Client) | PostgresError = { settings ->
-  match tcp.connect(settings.host, settings.port)
-    | #some(connection) ->
-      def reader = readerOf(connection)
-
-      def signedIn = proc {
-        try send(reader, wire.startup(settings.user, settings.database))
-        return try started(reader, settings, [])
-      }
-
-      if not (signedIn is #some(_)) then tcp.close(connection)
-      signedIn
-    | e -> fromTcp(e)
+  connectWith(settings, #prefer)
 }
+
+--| Opens a connection to the server `settings` name, secured with TLS as `tls` says, and signs in,
+  such as `connectWith(settings, #require(#system))` for a server whose certificate an authority
+  the system trusts signed.
+export def connectWith
+  : [Async, Random, Tcp] Settings, Tls -> #some(Client) | PostgresError
+  = { settings, tls ->
+    match tcp.connect(settings.host, settings.port)
+      | #some(connection) -> signIn(connection, settings, tls)
+      | e -> fromTcp(e)
+  }
+
+--| Secures `connection`, just opened, as `tls` says, and signs in on it, or closes it.
+def signIn
+  : [Async, Random, Tcp] Connection, Settings, Tls -> #some(Client) | PostgresError
+  = { connection, settings, tls ->
+    def signedIn = proc {
+      try secured(connection, settings.host, tls)
+      def reader = readerOf(connection)
+      try send(reader, wire.startup(settings.user, settings.database))
+      return try started(reader, settings, [])
+    }
+
+    if not (signedIn is #some(_)) then tcp.close(connection)
+    signedIn
+  }
 
 --| Ends the session and closes the connection.
 export def close: [Async, Tcp] Client -> () = { client ->
   ignore(tcp.write(client.connection, wire.terminate))
   tcp.close(client.connection)
 }
+
+-- Borrowing a connection
+
+--| What makes connections interchangeable: the server, the database and who is signed in, with a
+  hash of the password, so that one who doesn't know it isn't lent a connection of one who does; and
+  `tls`, so that one who asks for a checked certificate isn't lent a connection that wasn't checked.
+def poolKey: Settings, Tls -> string = { settings, tls ->
+  def hashed = { text -> text \string.toUtf8 \hash.sha256 \scram.base64 }
+
+  def security = match tls
+    | #off -> "off"
+    | #prefer -> "prefer"
+    | #require(#unchecked) -> "unchecked"
+    | #require(#system) -> "system"
+    | #require(#authority(pem)) -> "authority {hashed(pem)}"
+
+  [
+    "postgres"
+    settings.host
+    "{settings.port}"
+    settings.user
+    settings.database
+    hashed(settings.password)
+    security
+  ] \string.join("\n")
+}
+
+--| What the next to borrow `client`'s connection must know: what the server said about itself as
+  the session started, each name and value on a line of its own.
+def kept: Client -> Array(UInt8) = { client ->
+  client.parameters \flatMap { (name, v) -> [name, v] } \string.join("\n") \string.toUtf8
+}
+
+--| The parameters [`kept`] wrote as `lines`.
+def parametersIn: list(string) -> list((string, string)) = { lines ->
+  match lines
+    | [name, v, ...rest] -> [(name, v), ...parametersIn(rest)]
+    | _ -> []
+}
+
+--| Ends whatever a borrower left on the connection: an open transaction, and then its settings,
+  temporary tables, locks and prepared statements. They are messages of their own, since
+  `DISCARD ALL` can't run with another statement.
+def reset: Array(UInt8) = Array[...wire.query("ROLLBACK"), ...wire.query("DISCARD ALL")]
+
+--| `ok` once the server has answered one statement of [`reset`], whose tag is `tag`, with the reader
+  after it, or `#malformed` when anything else comes.
+def resetAnswer: [Async, Tcp] Reader, string -> #some(Reader) | PostgresError = { reader, tag ->
+  match next(reader)
+    | #some(#parameterStatus(_, _), after) -> resetAnswer(after, tag)
+    | #some(#commandComplete(given), after) ->
+      if given != tag then #malformed("the server answered {given}, not {tag}") else
+        match next(after)
+          | #some(#readyForQuery("I"), ready) -> #some(ready)
+          | #some(other, _) -> unexpected(other, "after {tag}")
+          | e -> e
+    | #some(other, _) -> unexpected(other, "for {tag}")
+    | e -> e
+}
+
+--| Whether `connection`, which was kept, is ready to use: its last borrower wrote [`reset`] and left
+  the answers unread, so they are what comes, and nothing after them.
+def isReset: [Async, Tcp] Connection -> bool = { connection ->
+  def answered = proc {
+    def rolledBack = try resetAnswer(readerOf(connection), "ROLLBACK")
+    return try resetAnswer(rolledBack, "DISCARD ALL")
+  }
+
+  match answered
+    | #some(reader) -> reader.at == reader.kept \length
+    | _ -> false
+}
+
+--| A client on a connection kept for `settings`, or on a new one when none is.
+def borrow: [Async, Random, Tcp] Settings, Tls -> #some(Client) | PostgresError = { settings, tls ->
+  match tcp.borrow(poolKey(settings, tls), settings.host, settings.port)
+    | #some(connection, found) ->
+      match found
+        | #none -> signIn(connection, settings, tls)
+        | #some(bytes) ->
+          if isReset(connection) then
+            def lines = (string.fromUtf8(bytes) ?? "") \string.split(on = "\n")
+
+            #some(
+              Client(connection = connection, settings = settings, parameters = parametersIn(lines))
+            )
+          else
+            -- Nothing of this borrower's has been sent on it, so another can take its place.
+            tcp.close(connection)
+            borrow(settings, tls)
+    | #timeout -> #timeout
+    | e -> fromTcp(e)
+}
+
+--| Runs `body` with a client signed in as `settings` say, and gives what it gives, or why there is
+  no client. The connection is one an earlier call was done with, when the host keeps one, so that
+  only the first has to connect and sign in; the HTTP host keeps them from one request to the next.
+  No one else uses it while `body` runs.
+
+  Once `body` is done, a transaction it left open is rolled back, and what it changed in the session,
+  such as with `SET`, is undone, so that the next starts afresh. The client can't be used afterwards.
+  Do slow work that needs no database outside `body`: the host lends only so many connections at
+  once, and a call within `body` takes another.
+
+  The connection is encrypted when the server offers TLS, as [`connect`]'s is; [`withClientOver`]
+  chooses otherwise.
+export def withClient
+  : [c, Async, Random, Tcp]
+    Settings, ([c, Async, Random, Tcp] Client -> a) -> #some(a) | PostgresError
+  = { settings, body ->
+    withClientOver(settings, #prefer, body)
+  }
+
+--| Runs `body` with a client, as [`withClient`] does, on a connection secured with TLS as `tls`
+  says, as [`connectWith`]'s is. A connection secured one way isn't used for a call that asks for
+  another.
+export def withClientOver
+  : [c, Async, Random, Tcp]
+    Settings, Tls, ([c, Async, Random, Tcp] Client -> a) -> #some(a) | PostgresError
+  = { settings, tls, body ->
+    match borrow(settings, tls)
+      | #some(client) ->
+        def given = body(client)
+
+        match send(readerOf(client.connection), reset)
+          | ok -> tcp.giveBack(client.connection, kept(client))
+          | _ -> tcp.close(client.connection)
+
+        #some(given)
+      | e -> e
+  }
 
 -- Running statements
 
@@ -324,6 +523,8 @@ def readingAfter: Reading, Message -> #some(Reading) | #malformed(string) = { re
 --| What the messages `reader` reads give, up to the server's saying it is ready again, after
   `reading`: each statement's result, in order, or the first error. It calls itself last, with no
   `proc` around the call, so that a result of many rows takes no more stack than one of a few.
+  When the messages stop short of that, the connection is closed: what is left of them would be read
+  as the next statement's.
 def results
   : [Async, Tcp] Reader, Reading -> #some(list(Result)) | PostgresError
   = { reader, reading ->
@@ -332,8 +533,12 @@ def results
       | #some(message, after) ->
         match readingAfter(reading, message)
           | #some(next) -> results(after, next)
-          | #malformed(why) -> #malformed(why)
-      | e -> e
+          | #malformed(why) ->
+            tcp.close(reader.connection)
+            #malformed(why)
+      | e ->
+        tcp.close(reader.connection)
+        e
   }
 
 --| The results `reading` holds once the server is ready again, or the first error it sent.

@@ -181,11 +181,11 @@ export def answer
 --| `#ok` when `message`, the server's final message, carries `expected`, the signature [`answer`]
   gave, so that the server knows the password; otherwise why not.
 export def verify: string, Array(UInt8) -> #ok | #malformed(string) = { message, expected ->
-  match (attribute(message, "v"), attribute(message, "e"))
-    | (#some(v), _) ->
+  match attribute(message, "v"), attribute(message, "e")
+    | #some(v), _ ->
       if v == base64(expected)
         then #ok
         else #malformed("the server's signature is wrong, so it doesn't know the password")
-    | (_, #some(e)) -> #malformed("the server refused the proof: {e}")
+    | _, #some(e) -> #malformed("the server refused the proof: {e}")
     | _ -> #malformed("the server's final message isn't SCRAM: '{message}'")
 }

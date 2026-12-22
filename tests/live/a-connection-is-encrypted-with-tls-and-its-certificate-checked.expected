@@ -1,0 +1,4 @@
+[#some(#bool(false))]
+[#some(#bool(true))]
+[#some(#bool(true))]
+connection failed

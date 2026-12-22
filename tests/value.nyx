@@ -36,11 +36,11 @@ def `a text column that isn't UTF-8 is malformed` = {
 --| The type `v` is sent as, and its text, or `null` for a null.
 def show: Value -> string = { v ->
   match value.encode(v)
-    | (typeOid, #some(bytes)) ->
+    | typeOid, #some(bytes) ->
       match string.fromUtf8(bytes)
         | #some(written) -> "{typeOid} {written}"
         | #invalidUtf8 -> "{typeOid} {bytes}"
-    | (typeOid, #null) -> "{typeOid} null"
+    | typeOid, #null -> "{typeOid} null"
 }
 
 def parameters: list(sent: Value, shown: string) = [

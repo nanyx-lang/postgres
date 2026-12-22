@@ -1,10 +1,10 @@
 package = (
   name = "nanyx.postgres"
-  version = "0.3.0"
+  version = "0.4.0"
   description = "A PostgreSQL client written in Nanyx over the Tcp context the hosts provide"
   license = "MIT"
   repository = "nanyx-lang/postgres"
-  nanyx = "0.89"
+  nanyx = "0.90"
   sources = ["src/**/*.nyx"]
   tests = ["tests/*.nyx"]
 )

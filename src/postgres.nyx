@@ -23,9 +23,10 @@ export wire (Column)
 import (
   nanyx/async as (Async)
   nanyx/collections
+  nanyx/crypto as crypto
+  nanyx/encoding as encoding
   nanyx/random as random & (Random)
-  nanyx/tcp as tcp & (Connection, Tcp, Trust)
-  hash as hash
+  nanyx/tcp as tcp & (Connection, Reader, Tcp, Trust)
   scram as scram
   value as value & (Value)
   wire as wire & (Column, Message)
@@ -109,9 +110,6 @@ export def parameter: Client, string -> #some(string) | #notFound = { client, na
   lookup(client.parameters, name)
 }
 
---| How many bytes are read at a time.
-def chunkSize: int = 65536
-
 --| `error`, a `Tcp` failure, as a [`PostgresError`].
 def fromTcp: tcp.TcpError -> PostgresError = {
   | #connectionFailed(message) -> #connectionFailed(message)
@@ -134,41 +132,23 @@ def serverError: list((string, string)) -> PostgresError = { fields ->
   )
 }
 
---| What has been read from a connection and not yet used: the bytes, and where the next message in
-  them starts.
-type Reader = (connection: Connection, kept: Array(UInt8), at: int)
-
---| A reader of `connection` that has read nothing yet.
-def readerOf: Connection -> Reader = { connection ->
-  Reader(connection = connection, kept = Array[], at = 0)
-}
-
 --| The next message from the server that matters to the client, and the reader after it, reading
   more until it is whole. A notice, and a notification no `LISTEN` asked for, are skipped.
 def next: [Async, Tcp] Reader -> #some(Message, Reader) | PostgresError = { reader ->
-  match wire.parse(reader.kept, reader.at)
-    | #message(#notice(_), after) | #message(#notification(_, _, _), after) -> next(
-      reader with (at = after)
-    )
-    | #message(message, after) -> #some(message, reader with (at = after))
+  match tcp.readNext(reader, wire.parse)
+    | #some(#notice(_), after) | #some(#notification(_, _, _), after) -> next(after)
+    | #some(message, after) -> #some(message, after)
     | #malformed(why) -> #malformed(why)
-    | #incomplete ->
-      match tcp.read(reader.connection, chunkSize)
-        | #some(more) ->
-          if more \isEmpty
-            then #closed
-            else next(reader with (kept = Array[...reader.kept \skip(reader.at), ...more], at = 0))
-        | e -> fromTcp(e)
+    | #closed -> #closed
+    | #connectionFailed(why) | #other(why) -> #connectionFailed(why)
+    | #cancelled -> #cancelled
 }
 
---| Writes `bytes` to the connection `reader` reads. What a write gives once it is sent is taken as
-  whatever isn't a `TcpError`, so that the package builds both with a `Tcp` that gives `#ok` and with
-  one that gives `ok`.
+--| Writes `bytes` to the connection `reader` reads.
 def send: [Async, Tcp] Reader, Array(UInt8) -> ok | PostgresError = { reader, bytes ->
-  match tcp.write(reader.connection, bytes)
-    | #connectionFailed(message) | #other(message) -> #connectionFailed(message)
-    | #cancelled -> #cancelled
-    | _ -> ok
+  match tcp.write(tcp.connectionOf(reader), bytes)
+    | ok -> ok
+    | e -> fromTcp(e)
 }
 
 --| `message`, which the server sent when it should have sent something else, as an error: the
@@ -183,12 +163,7 @@ def unexpected: Message, string -> PostgresError = { message, during ->
 
 --| A fresh nonce for SCRAM: 24 random bytes, in base64.
 def nonce: [Random] () -> string = { _ ->
-  def word = { _ ->
-    def drawn = bits()
-    [0..7] \map { i -> UInt8.fromInt(drawn \int.shiftRightUnsigned(i * 8) \int.bitAnd(0xff)) }
-  }
-
-  [0..2] \flatMap(word) \array.fromList \scram.base64
+  encoding.toBase64(random.bytes(24))
 }
 
 --| The text of the bytes of a SASL message, `data`.
@@ -261,7 +236,7 @@ def started
         )
         | #readyForQuery(_) ->
           return Client(
-            connection = after.connection
+            connection = tcp.connectionOf(after)
             settings = settings
             parameters = parameters \reverse
           )
@@ -292,7 +267,7 @@ def secured: [Async, Tcp] Connection, string, Tls -> ok | PostgresError = { conn
   if tls is #off
     then ok
     else proc {
-      try send(readerOf(connection), wire.sslRequest)
+      try send(tcp.reader(connection), wire.sslRequest)
 
       -- One byte, and no more: what follows it must come through TLS.
       def answer = match tcp.read(connection, 1)
@@ -338,7 +313,7 @@ def signIn
   = { connection, settings, tls ->
     def signedIn = proc {
       try secured(connection, settings.host, tls)
-      def reader = readerOf(connection)
+      def reader = tcp.reader(connection)
       try send(reader, wire.startup(settings.user, settings.database))
       return try started(reader, settings, [])
     }
@@ -359,7 +334,7 @@ export def close: [Async, Tcp] Client -> () = { client ->
   hash of the password, so that one who doesn't know it isn't lent a connection of one who does; and
   `tls`, so that one who asks for a checked certificate isn't lent a connection that wasn't checked.
 def poolKey: Settings, Tls -> string = { settings, tls ->
-  def hashed = { text -> text \string.toUtf8 \hash.sha256 \scram.base64 }
+  def hashed = { text -> text \string.toUtf8 \crypto.sha256 \encoding.toBase64 }
 
   def security = match tls
     | #off -> "off"
@@ -403,12 +378,12 @@ def resetAnswer: [Async, Tcp] Reader, string -> #some(Reader) | PostgresError = 
   the answers unread, so they are what comes, and nothing after them.
 def isReset: [Async, Tcp] Connection -> bool = { connection ->
   def answered = proc {
-    def rolledBack = try resetAnswer(readerOf(connection), "ROLLBACK")
+    def rolledBack = try resetAnswer(tcp.reader(connection), "ROLLBACK")
     return try resetAnswer(rolledBack, "DISCARD ALL")
   }
 
   match answered
-    | #some(reader) -> reader.at == reader.kept \length
+    | #some(reader) -> tcp.unread(reader) \isEmpty
     | _ -> false
 }
 
@@ -493,10 +468,10 @@ def results
         match readingAfter(reading, message)
           | #some(next) -> results(after, next)
           | #malformed(why) ->
-            tcp.close(reader.connection)
+            tcp.close(tcp.connectionOf(reader))
             #malformed(why)
       | e ->
-        tcp.close(reader.connection)
+        tcp.close(tcp.connectionOf(reader))
         e
   }
 
@@ -513,7 +488,7 @@ def finished: Reading -> #some(list(Result)) | PostgresError = { reading ->
 def run
   : [Async, Tcp] Client, Array(UInt8) -> #some(list(Result)) | PostgresError
   = { client, bytes ->
-    def reader = readerOf(client.connection)
+    def reader = tcp.reader(client.connection)
 
     proc {
       try send(reader, bytes)
@@ -579,7 +554,7 @@ export def connectWith
       | #some(client) ->
         def given = using(client, body)
 
-        match send(readerOf(client.connection), reset)
+        match send(tcp.reader(client.connection), reset)
           | ok -> tcp.giveBack(client.connection, Array[])
           | _ -> tcp.close(client.connection)
 

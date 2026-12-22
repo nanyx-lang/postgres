@@ -1,6 +1,6 @@
 ::install nanyx.postgres ./nanyx.postgres
 
-import nanyx.postgres/postgres as postgres & (Client, PostgresError)
+import nanyx.postgres/postgres as postgres & (Postgres, PostgresError)
 
 def settings = (
   host = "localhost"
@@ -16,26 +16,23 @@ def describe: PostgresError -> string = {
   | other -> "{other}"
 }
 
-def run: [Async, Console, Random, Tcp] Client -> () = { client ->
-  match postgres.query(client, "SELECT nonsense", [])
+def run: [Async, Console, Postgres] () -> () = {
+  match postgres.query("SELECT nonsense", [])
     | #some(result) -> println(result)
     | e -> println(describe(e))
 
-  match postgres.query(client, "SELECT 1 / $1::int", [#int(0)])
+  match postgres.query("SELECT 1 / $1::int", [#int(0)])
     | #some(result) -> println(result)
     | e -> println(describe(e))
 
   -- A unique key repeated: the error has a detail.
   ignore(
-    postgres.script(
-      client
-      "DROP TABLE IF EXISTS nyx_keys; CREATE TABLE nyx_keys (k text PRIMARY KEY)"
-    )
+    postgres.script("DROP TABLE IF EXISTS nyx_keys; CREATE TABLE nyx_keys (k text PRIMARY KEY)")
   )
 
-  println(postgres.execute(client, "INSERT INTO nyx_keys VALUES ($1)", [#text("a")]))
+  println(postgres.execute("INSERT INTO nyx_keys VALUES ($1)", [#text("a")]))
 
-  match postgres.execute(client, "INSERT INTO nyx_keys VALUES ($1)", [#text("a")])
+  match postgres.execute("INSERT INTO nyx_keys VALUES ($1)", [#text("a")])
     | #serverError(e) ->
       println(e.code)
       println(e.detail)
@@ -43,39 +40,38 @@ def run: [Async, Console, Random, Tcp] Client -> () = { client ->
 
   -- A script stops at its first error, and its statements are undone.
   match postgres.script(
-    client
     "INSERT INTO nyx_keys VALUES ('b'); SELECT nonsense; INSERT INTO nyx_keys VALUES ('c')"
   )
     | #some(results) -> println(results)
     | e -> println(describe(e))
 
   -- A transaction, rolled back.
-  println(postgres.execute(client, "BEGIN", []))
-  println(postgres.execute(client, "INSERT INTO nyx_keys VALUES ($1)", [#text("d")]))
-  println(postgres.execute(client, "ROLLBACK", []))
+  println(postgres.execute("BEGIN", []))
+  println(postgres.execute("INSERT INTO nyx_keys VALUES ($1)", [#text("d")]))
+  println(postgres.execute("ROLLBACK", []))
 
-  match postgres.query(client, "SELECT k FROM nyx_keys ORDER BY k", [])
+  match postgres.query("SELECT k FROM nyx_keys ORDER BY k", [])
     | #some(result) -> println(result.rows)
     | e -> println(describe(e))
 
-  ignore(postgres.execute(client, "DROP TABLE nyx_keys", []))
+  ignore(postgres.execute("DROP TABLE nyx_keys", []))
 }
 
-match postgres.connect(settings)
+match postgres.open(settings)
   | #some(client) ->
-    run(client)
+    postgres.using(client) { run() }
     postgres.close(client)
   | e -> println(describe(e))
 
 -- Signing in fails: a wrong password, a database that isn't there, and no server at all.
-match postgres.connect(settings with (password = "wrong"))
+match postgres.open(settings with (password = "wrong"))
   | #some(_) -> println("signed in with the wrong password")
   | e -> println(describe(e))
 
-match postgres.connect(settings with (database = "nyx_missing"))
+match postgres.open(settings with (database = "nyx_missing"))
   | #some(_) -> println("connected to a missing database")
   | e -> println(describe(e))
 
-match postgres.connect(settings with (port = 1))
+match postgres.open(settings with (port = 1))
   | #connectionFailed(_) -> println("connection failed")
   | other -> println(describe(other))

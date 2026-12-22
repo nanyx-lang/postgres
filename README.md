@@ -16,7 +16,7 @@ nanyx install nanyx.postgres
 A script names it in an `::install` line instead:
 
 ```nanyx
-::install nanyx.postgres 0.3.0
+::install nanyx.postgres 0.4.0
 ```
 
 ## Use
@@ -25,7 +25,7 @@ Code that uses the database requires the `Postgres` context, and `connect` provi
 HTTP host that counts the people over an age:
 
 ```nanyx
-::install nanyx.postgres 0.3.0
+::install nanyx.postgres 0.4.0
 ::host nanyx.http.host
 
 module main
@@ -105,7 +105,7 @@ choose, as PostgreSQL's `sslmode` does:
 | `#require(#authority(pem))` | `verify-full` | always                           | against the certificates in `pem` only       |
 
 A managed database whose certificate a provider's own authority signs is `#require(#authority(pem))`, with the
-provider's certificate as PEM text. It needs compiler 0.89 or later, whose hosts provide TLS under `nanyx run`.
+provider's certificate as PEM text. It needs compiler 0.90 or later, whose hosts provide TLS under `nanyx run`.
 
 A connection secured one way is never lent to a `connectWith` that asks for another.
 
@@ -155,7 +155,7 @@ client asks for TLS, which encrypts nothing in memory. It knows no SQL, so
 code that uses the client is tested with no PostgreSQL running and no network:
 
 ```nanyx
-::install nanyx.postgres 0.3.0
+::install nanyx.postgres 0.4.0
 
 import (
   nanyx.postgres/fake as fake & (Answer)

@@ -11,13 +11,13 @@ def messages: list(Message) = [
   #readyForQuery("I")
 ]
 
-def bytes: Array(UInt8) = messages \flatMap { m -> wire.encode(m) \array.toList } \array.fromList
+def bytes: Array(UInt8) = messages \map(wire.encode) \array.concat
 
 --| The messages read from `bytes`, from `at`, after `done`, last first, and how reading ended.
 def readAll: Array(UInt8), int, list(Message) -> (list(Message), string) = { bytes, at, done ->
   match wire.parse(bytes, at)
-    | #message(message, after) -> readAll(bytes, after, [message, ...done])
-    | #incomplete -> (done \reverse, "incomplete at {at} of {bytes \length}")
+    | #some(message, after) -> readAll(bytes, after, [message, ...done])
+    | #incomplete(_) -> (done \reverse, "incomplete at {at} of {bytes \length}")
     | #malformed(why) -> (done \reverse, "malformed: {why}")
 }
 
@@ -35,7 +35,7 @@ def `bytes cut anywhere give the whole messages before the cut and no more` = {
 @test
 def `an error keeps its fields` = {
   def error: Message = #error([("S", "ERROR"), ("C", "42601"), ("M", "syntax error")])
-  assert(wire.parse(wire.encode(error), 0) == #message(error, 34))
+  assert(wire.parse(wire.encode(error), 0) == #some(error, 34))
 }
 
 @test
@@ -89,4 +89,13 @@ def `an extended query is read as a server reads it` = {
   ]
 
   assert(readClient(extended, 0, []) == expected)
+}
+
+@test
+def `part of a message says how many bytes it needs` = {
+  def whole = wire.encode(#commandComplete("SELECT 1"))
+
+  assert(wire.parse(whole \array.take(4), 0) == #incomplete(5))
+  assert(wire.parse(whole \array.take(5), 0) == #incomplete(whole \length))
+  assert(wire.parse(Array[0, ...whole \array.take(9)], 1) == #incomplete(whole \length))
 }

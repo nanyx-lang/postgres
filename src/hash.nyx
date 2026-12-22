@@ -117,7 +117,7 @@ def byteAt: Array(UInt8), int -> int = { bytes, i ->
 
 --| The 32-bit word whose bytes, high byte first, are the four at `at` of `bytes`.
 def bigEndianAt: Array(UInt8), int -> int = { bytes, at ->
-  [0..<4] \fold(0) { word, i -> word \int.shiftLeft(8) \int.bitOr(byteAt(bytes, at + i)) }
+  [0..3] \fold(0) { word, i -> word \int.shiftLeft(8) \int.bitOr(byteAt(bytes, at + i)) }
 }
 
 --| The 64 words of the schedule of the block at `offset` of `bytes`.
@@ -126,9 +126,9 @@ def schedule: Array(UInt8), int -> Array(int) = { bytes, offset ->
     def w: MArray(int) = MArray.create(64)
     def get = { i -> w \at(i) ?? 0 }
 
-    for 0..<16 | i -> ignore(w \set(i, bigEndianAt(bytes, offset + i * 4)))
+    for 0..15 | i -> ignore(w \set(i, bigEndianAt(bytes, offset + i * 4)))
 
-    for 16..<64 | i ->
+    for 16..63 | i ->
       def s0 = xor3(
         rotate(get(i - 15), 7)
         rotate(get(i - 15), 18)

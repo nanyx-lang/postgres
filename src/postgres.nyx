@@ -164,10 +164,10 @@ def unexpected: Message, string -> PostgresError = { message, during ->
 def nonce: [Random] () -> string = { _ ->
   def word = { _ ->
     def drawn = bits()
-    [0..<8] \map { i -> UInt8.fromInt(drawn \int.shiftRightUnsigned(i * 8) \int.bitAnd(0xff)) }
+    [0..7] \map { i -> UInt8.fromInt(drawn \int.shiftRightUnsigned(i * 8) \int.bitAnd(0xff)) }
   }
 
-  [0..<3] \flatMap(word) \array.fromList \scram.base64
+  [0..2] \flatMap(word) \array.fromList \scram.base64
 }
 
 --| The text of the bytes of a SASL message, `data`.

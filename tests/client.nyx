@@ -3,7 +3,7 @@
 module clientTests
 
 import (
-  nanyx/tcp as (Tcp)
+  nanyx/tcp as tcp & (Tcp)
   nanyx.postgres/fake as fake & (Answer)
   nanyx.postgres/postgres as postgres & (Client, Value)
 )
@@ -119,4 +119,122 @@ def `count reads the command tag's last number, or 0` = {
   assert(postgres.count(result("UPDATE 3")) == 3)
   assert(postgres.count(result("INSERT 0 5")) == 5)
   assert(postgres.count(result("CREATE TABLE")) == 0)
+}
+
+@test
+def `a connection asks for TLS, and signs in whatever Tls says when the server agrees` = {
+  fake.serve("secret", answer) {
+    for [#off, #prefer, #require(#system), #require(#unchecked)] | tls ->
+      match postgres.connectWith(settings, tls)
+        | #some(client) -> postgres.close(client)
+        | e -> crash("connectWith({tls}) gave {e}")
+  }
+}
+
+-- A server that answers each write with `reply`.
+def answering: [c] Array(UInt8), ([c, Tcp] () -> a) -> a = { reply, body ->
+  tcp.fake({ _ -> reply }, body)
+}
+
+@test
+def `a server that refuses TLS is refused when TLS is required` = {
+  answering(Array[78]) {
+    match postgres.connectWith(settings, #require(#system))
+      | #connectionFailed(why) -> assert(why == "the server doesn't accept TLS, which is required")
+      | e -> crash("connectWith gave {e}")
+  }
+}
+
+@test
+def `an SSL request answered with neither S nor N is malformed` = {
+  answering(Array[88]) {
+    match postgres.connectWith(settings, #prefer)
+      | #malformed(why) -> assert(why == "the server answered the SSL request with [88]")
+      | e -> crash("connectWith gave {e}")
+  }
+}
+
+@test
+def `withClient signs in once, and the next is lent the connection with its parameters` = {
+  memory {
+    -- Signing in draws the nonce's random bits, so they say whether it was done.
+    mut drawn = 0
+
+    use Random(
+      bits = { _ ->
+        drawn := drawn + 1
+        drawn
+      }
+    )
+
+    fake.serve("secret", answer) {
+      def version = { _ ->
+        postgres.withClient(settings) { client ->
+          assert(postgres.execute(client, insert, [#text("Ada")]) == #some(1))
+          postgres.parameter(client, "server_version")
+        }
+      }
+
+      assert(version() == #some(#some("17.0 (nanyx.postgres fake)")))
+      def once = drawn
+      assert(once > 0)
+      assert(version() == #some(#some("17.0 (nanyx.postgres fake)")))
+      assert(drawn == once)
+    }
+  }
+}
+
+@test
+def `withClient doesn't lend a connection to one with another password` = {
+  fake.serve("secret", answer) {
+    assert(postgres.withClient(settings) { _ -> 1 } == #some(1))
+
+    match postgres.withClient(settings with (password = "wrong")) { _ -> 2 }
+      | #serverError(error) -> assert(error.code == "28P01")
+      | e -> crash("withClient gave {e}")
+  }
+}
+
+@test
+def `a client kept after withClient is done can't be used` = {
+  fake.serve("secret", answer) {
+    match postgres.withClient(settings) { client -> client }
+      | #some(client) ->
+        postgres.close(client)
+        assert(postgres.execute(client, insert, [#text("Ada")]) is #connectionFailed(_))
+      | e -> crash("withClient gave {e}")
+  }
+}
+
+@test
+def `withClientOver doesn't lend a connection secured another way` = {
+  memory {
+    mut drawn = 0
+
+    use Random(
+      bits = { _ ->
+        drawn := drawn + 1
+        drawn
+      }
+    )
+
+    fake.serve("secret", answer) {
+      -- The bits signing in drew, none when a connection was lent that had signed in.
+      def drawnBy = { tls ->
+        def before = drawn
+        assert(postgres.withClientOver(settings, tls) { _ -> () } is #some(_))
+        drawn - before
+      }
+
+      for [
+        #off
+        #prefer
+        #require(#system)
+        #require(#authority("a"))
+        #require(#authority("b"))
+      ] | tls ->
+        assert(drawnBy(tls) > 0)
+        assert(drawnBy(tls) == 0)
+    }
+  }
 }

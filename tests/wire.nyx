@@ -1,0 +1,87 @@
+--| The wire protocol's messages, written and read back however the bytes are cut.
+module wireTests
+
+import nanyx.postgres/wire as wire & (Message)
+
+-- What a server sends for `SELECT 1 AS n, NULL AS x`, then that it is ready.
+def messages: list(Message) = [
+  #rowDescription([wire.Column(name = "n", typeOid = 23), wire.Column(name = "x", typeOid = 25)])
+  #dataRow([#some(string.toUtf8("1")), #null])
+  #commandComplete("SELECT 1")
+  #readyForQuery("I")
+]
+
+def bytes: Array(UInt8) = messages \flatMap { m -> wire.encode(m) \array.toList } \array.fromList
+
+--| The messages read from `bytes`, from `at`, after `done`, last first, and how reading ended.
+def readAll: Array(UInt8), int, list(Message) -> (list(Message), string) = { bytes, at, done ->
+  match wire.parse(bytes, at)
+    | #message(message, after) -> readAll(bytes, after, [message, ...done])
+    | #incomplete -> (done \reverse, "incomplete at {at} of {bytes \length}")
+    | #malformed(why) -> (done \reverse, "malformed: {why}")
+}
+
+@test
+def `a server's messages are read back as they were written` = {
+  assert(readAll(bytes, 0, []) == (messages, "incomplete at 83 of 83"))
+}
+
+@test
+def `bytes cut anywhere give the whole messages before the cut and no more` = {
+  def counts = [0..bytes \length] \map { cut -> readAll(bytes \take(cut), 0, []).0 \length }
+  assert(counts \distinct == [0, 1, 2, 3, 4])
+}
+
+@test
+def `an error keeps its fields` = {
+  def error: Message = #error([("S", "ERROR"), ("C", "42601"), ("M", "syntax error")])
+  assert(wire.parse(wire.encode(error), 0) == #message(error, 34))
+}
+
+@test
+def `a length that can't be is malformed` = {
+  assert(wire.parse(Array[90, 0, 0, 0, 2, 73], 0) == #malformed("a message's length is 2"))
+}
+
+@test
+def `a startup message is read as a server reads it` = {
+  def startup = #startup(
+    [
+      ("user", "ada")
+      ("database", "app")
+      ("client_encoding", "UTF8")
+      ("application_name", "nanyx.postgres")
+    ]
+  )
+
+  assert(wire.parseClient(wire.startup("ada", "app"), 0, true) == #message(startup, 84))
+}
+
+def readClient
+  : Array(UInt8), int, list(wire.ClientMessage) -> list(wire.ClientMessage)
+  = { bytes, at, done ->
+    match wire.parseClient(bytes, at, false)
+      | #message(message, after) -> readClient(bytes, after, [message, ...done])
+      | _ -> done \reverse
+  }
+
+@test
+def `an extended query is read as a server reads it` = {
+  def extended: Array(UInt8) = Array[
+    ...wire.parseStatement("SELECT $1", [20])
+    ...wire.bind([#some(string.toUtf8("7")), #null])
+    ...wire.describePortal
+    ...wire.execute
+    ...wire.sync
+  ]
+
+  def expected: list(wire.ClientMessage) = [
+    #parse("SELECT $1", [20])
+    #bind([#some(string.toUtf8("7")), #null])
+    #describe
+    #execute
+    #sync
+  ]
+
+  assert(readClient(extended, 0, []) == expected)
+}

@@ -24,7 +24,7 @@ def digit: int -> string = { n ->
 --| `bytes` written in base64, with `=` padding.
 export def base64: Array(UInt8) -> string = { bytes ->
   def group = { (chunk: list(UInt8)) ->
-    def n = [0..<3] \fold(0) { n, i ->
+    def n = [0..2] \fold(0) { n, i ->
       n \int.shiftLeft(8) \int.bitOr(UInt8.toInt(chunk \at(i) ?? 0))
     }
 
@@ -48,7 +48,7 @@ def valueOf: int -> #some(int) | #notBase64 = { c ->
 
 --| The bytes `values`, the six bits of each of up to four base64 characters, write.
 def bytesOfGroup: list(int) -> list(UInt8) = { values ->
-  def n = [0..<4] \fold(0) { n, i -> n \int.shiftLeft(6) \int.bitOr(values \at(i) ?? 0) }
+  def n = [0..3] \fold(0) { n, i -> n \int.shiftLeft(6) \int.bitOr(values \at(i) ?? 0) }
 
   [16, 8, 0]
     \take(values \length - 1)

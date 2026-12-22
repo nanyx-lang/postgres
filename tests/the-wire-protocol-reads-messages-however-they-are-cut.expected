@@ -1,7 +1,0 @@
-true
-incomplete at 83 of 83
-[0, 1, 2, 3, 4]
-#message(#error([(S, ERROR), (C, 42601), (M, syntax error)]), 34)
-#malformed(a message's length is 2)
-#message(#startup([(user, ada), (database, app), (client_encoding, UTF8), (application_name, nanyx.postgres)]), 84)
-[#parse(SELECT $1, [20]), #bind([#some([55]), #null]), #describe, #execute, #sync]
